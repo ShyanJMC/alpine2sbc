@@ -172,13 +172,13 @@ fn build_uboot(
              ROCKCHIP_TPL=$({tpl}) && \
              [ -n \"$BL31\" ] || {{ echo 'BL31 blob not found in rkbin'; exit 1; }} && \
              [ -n \"$ROCKCHIP_TPL\" ] || {{ echo 'ROCKCHIP_TPL blob not found in rkbin'; exit 1; }} && \
-             make -j$(nproc) BL31=$BL31 ROCKCHIP_TPL=$ROCKCHIP_TPL",
+             make -j$(nproc) NO_PYTHON_BINDING=1 BL31=$BL31 ROCKCHIP_TPL=$ROCKCHIP_TPL",
             defconfig = defconfig,
             bl31 = bl31_cmd,
             tpl = tpl_cmd,
         )
     } else {
-        format!("cd /build/uboot && make {defconfig} && make -j$(nproc)", defconfig = defconfig)
+        format!("cd /build/uboot && make {defconfig} && make -j$(nproc) NO_PYTHON_BINDING=1", defconfig = defconfig)
     };
     info!("Building U-Boot with defconfig: {}", defconfig);
     run_in_chroot(&chroot_dir, &build_cmd).context("U-Boot build failed")?;
