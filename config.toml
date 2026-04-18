@@ -1,0 +1,100 @@
+# alpine-sbc-builder configuration
+# This file configures the image to be built.
+
+[image]
+# Target board (must match a directory name under boards/)
+board = "orangepi5plus"
+# Alpine Linux version for the rootfs
+alpine_version = "edge"
+# Output image filename
+output = "alpine-orangepi5plus.img"
+# Total image size in MiB
+image_size_mib = 2048
+# Root filesystem type
+rootfs_type = "ext4"
+# Hostname for the generated image
+hostname = "opi5plus"
+# Timezone
+timezone = "America/Buenos_Aires"
+
+[user]
+# Non-root user to create
+name = "admin"
+# Password hash (generate with: openssl passwd -6 'your_password')
+# Or use plaintext with password_plain (less secure, stored in config)
+password_hash = "$6$rounds=10000$saltsalt$hashhashhashhash"
+# Groups the user belongs to
+groups = ["wheel", "audio", "video", "netdev"]
+# SSH authorized keys (one per line)
+ssh_keys = [
+    "ssh-ed25519 AAAAC3Nz... user@workstation",
+]
+# Shell
+shell = "/bin/ash"
+
+[sudo]
+# Whether to install and configure doas (Alpine's sudo alternative)
+# doas is simpler and auditable — preferred over sudo for Alpine
+use_doas = true
+# If true, require password for privilege escalation
+require_password = true
+# Extra doas rules (appended to /etc/doas.d/user.conf)
+extra_rules = []
+
+[packages]
+# Base system packages (always installed)
+base = [
+    "alpine-base",
+    "openrc",
+    "busybox",
+    "mkinitfs",
+    "e2fsprogs",
+    "util-linux",
+    "blkid",
+]
+
+# Networking
+network = [
+    "ifupdown-ng",
+    "dhcpcd",
+    "openssh",
+    "iptables",
+    "nftables",
+    "wireguard-tools",
+    "curl",
+]
+
+# System utilities
+system = [
+    "doas",
+    "htop",
+    "lsblk",
+    "eudev",
+    "chrony",
+    "logrotate",
+    "dcron",
+]
+
+# Extra packages the user wants
+extra = [
+    "git",
+    "tmux",
+    "micro",
+    "podman",
+    "fuse-overlayfs",
+    "slirp4netns",
+    "openssh",
+]
+
+# Custom APK repositories to add (for self-hosted kernel packages etc.)
+[packages.repositories]
+# Name = URL
+# self_hosted = "https://your-server.example.com/alpine/packages"
+
+[boot_firmware]
+# Self-hosted firmware repository for /boot contents
+# If set, the builder will fetch DTBs, u-boot, and extlinux.conf
+# from this URL instead of building from source.
+# This is useful for CI: build kernel once, publish artifacts,
+# then reference them here for image assembly.
+# base_url = "https://your-server.example.com/firmware/orangepi5plus"

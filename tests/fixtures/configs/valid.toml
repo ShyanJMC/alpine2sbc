@@ -1,0 +1,26 @@
+board = "testboard"
+alpine_version = "edge"
+
+[kernel]
+mode = "firmware"
+
+[kernel.firmware]
+url = "https://example.com/u-boot.bin"
+sha256 = "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890"
+
+[uboot]
+mode = "prebuilt"
+url = "https://example.com/idbloader.bin"
+sha256 = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
+
+[image]
+hostname = "alpine-testboard"
+timezone = "UTC"
+image_size_mib = 512
+
+[user]
+name = "alpine"
+password_hash = "$6$rounds=65536$fakesalt$fakehash"
+sudo = "nopasswd"
+shell = "/bin/sh"
+groups = ["wheel"]

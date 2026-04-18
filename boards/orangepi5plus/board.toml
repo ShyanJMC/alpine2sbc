@@ -1,0 +1,63 @@
+# Board definition for Orange Pi 5 Plus
+# This file describes hardware-specific details for image generation.
+# DO NOT edit for normal use — this ships with the project.
+
+[board]
+name = "orangepi5plus"
+display_name = "Orange Pi 5 Plus"
+soc = "rk3588"
+arch = "aarch64"
+dts = "rk3588-orangepi-5-plus"
+
+[kernel]
+source = "https://github.com/armbian/linux-rockchip.git"
+branch = "rk-6.1-rkr4.1"
+defconfig = "rockchip_linux_defconfig"
+config_fragments = [
+    "rk3588-server.config",
+]
+
+[uboot]
+source = "https://github.com/u-boot/u-boot.git"
+tag = "v2024.10"
+defconfig = "orangepi-5-plus-rk3588_defconfig"
+rkbin_source = "https://github.com/rockchip-linux/rkbin.git"
+rkbin_branch = "master"
+
+[firmware]
+dtb_path = "rockchip/rk3588-orangepi-5-plus.dtb"
+spi_flash = true
+emmc_boot = true
+boot_files = []
+
+[boot]
+loader = "extlinux"
+console = "ttyS2,1500000"
+root_part_label = "rootfs"
+extra_cmdline = "earlycon=uart8250,mmio32,0xfeb50000 console=ttyFIQ0"
+
+[network]
+default_interfaces = ["eth0", "eth1"]
+
+# ── Partition layout ──────────────────────────────────────────────────────────
+# Offsets in KiB. These are Rockchip RK3588-specific values.
+# uboot_offset_kib * 2 = sector number (512-byte sectors) for idbloader.img
+# uboot_itb_offset_kib * 2 = sector number for u-boot.itb
+[partitions]
+scheme = "gpt"
+uboot_offset_kib = 64
+uboot_itb_offset_kib = 16384
+
+[[partitions.parts]]
+label = "boot"
+type = "esp"
+filesystem = "vfat"
+size_mib = 128
+mountpoint = "/boot"
+
+[[partitions.parts]]
+label = "rootfs"
+type = "linux"
+filesystem = "ext4"
+size_mib = 0
+mountpoint = "/"

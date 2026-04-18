@@ -1,0 +1,4 @@
+alpine_version = "3.21"
+
+[kernel]
+mode = "firmware"

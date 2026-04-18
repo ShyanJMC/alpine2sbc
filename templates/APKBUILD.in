@@ -1,0 +1,86 @@
+# Template APKBUILD for Armbian-based RK3588 kernel
+# Variables surrounded by {{}} are replaced by alpine-sbc-builder at build time.
+
+# Maintainer: alpine-sbc-builder <builder@alpine.local>
+pkgname=linux-{{BOARD_NAME}}
+pkgver={{KERNEL_VERSION}}
+pkgrel=0
+pkgdesc="Armbian kernel for {{BOARD_DISPLAY_NAME}} ({{SOC}})"
+url="https://github.com/armbian/linux-rockchip"
+arch="aarch64"
+license="GPL-2.0-only"
+depends="mkinitfs"
+makedepends="
+    bc
+    bison
+    elfutils-dev
+    findutils
+    flex
+    gmp-dev
+    installkernel
+    linux-headers
+    mpc1-dev
+    mpfr-dev
+    openssl-dev>3
+    perl
+    python3
+    sed
+    xz
+    zstd
+"
+options="!strip !check !tracedeps
+    pmarch=aarch64
+"
+
+# Kernel source is pre-cloned at /build/kernel-src by alpine2sbc.
+# Board config + fragments are managed as source files.
+builddir="/build/kernel-src"
+source="
+    config-{{BOARD_NAME}}.aarch64
+    {{FRAGMENT_SOURCES}}
+"
+
+_flavor="{{BOARD_NAME}}"
+_kpkg="linux-${_flavor}"
+_config="config-${_flavor}.${CARCH}"
+
+prepare() {
+    cd "$builddir"
+    cp "$srcdir/$_config" .config
+
+    {{CONFIG_FRAGMENT_COMMANDS}}
+
+    make olddefconfig
+    echo "-${_flavor}" > localversion
+}
+
+build() {
+    cd "$builddir"
+    make -j$(nproc) Image modules dtbs
+}
+
+package() {
+    cd "$builddir"
+
+    _abi_release="${pkgver}-${_flavor}"
+
+    install -Dm644 arch/arm64/boot/Image \
+        "$pkgdir/boot/vmlinuz-${_flavor}"
+
+    make INSTALL_MOD_PATH="$pkgdir" INSTALL_MOD_STRIP=1 modules_install
+
+    rm -f "$pkgdir/lib/modules/${_abi_release}/build" \
+          "$pkgdir/lib/modules/${_abi_release}/source"
+
+    mkdir -p "$pkgdir/boot/dtbs/${_flavor}"
+    find arch/arm64/boot/dts/rockchip -name '*.dtb' \
+        -exec install -Dm644 {} "$pkgdir/boot/dtbs/${_flavor}/" \;
+
+    install -Dm644 System.map \
+        "$pkgdir/boot/System.map-${_flavor}"
+
+    install -Dm644 .config \
+        "$pkgdir/boot/config-${_flavor}"
+}
+
+sha512sums=""

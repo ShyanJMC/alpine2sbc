@@ -1,0 +1,32 @@
+[board]
+name = "testboard"
+display_name = "Test Board"
+soc = "rk3588"
+arch = "aarch64"
+console = "ttyS2,1500000"
+dtb = "rockchip/rk3588-test.dtb"
+
+[boot_firmware]
+idbloader_offset_kib = 64
+uboot_offset_kib = 16384
+
+[kernel]
+defconfig = "rockchip_linux_defconfig"
+source = "https://github.com/armbian/linux-rockchip.git"
+branch = "rk-6.1-rkr4"
+arch = "arm64"
+cross_compile = "aarch64-linux-musl-"
+
+[[partitions]]
+name = "boot"
+type = "vfat"
+start_mib = 16
+size_mib = 128
+flags = ["boot"]
+
+[[partitions]]
+name = "rootfs"
+type = "ext4"
+start_mib = 144
+size_mib = 0
+flags = []

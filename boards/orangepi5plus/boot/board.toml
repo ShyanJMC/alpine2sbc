@@ -1,0 +1,43 @@
+# Board definition for Orange Pi 5 Plus
+# This file describes hardware-specific details for image generation.
+
+[board]
+name = "orangepi5plus"
+display_name = "Orange Pi 5 Plus"
+soc = "rk3588"
+arch = "aarch64"
+dts = "rk3588-orangepi-5-plus"
+
+[kernel]
+# Armbian-based kernel source
+source = "https://github.com/armbian/linux-rockchip.git"
+branch = "rk-6.1-rkr4"
+defconfig = "rockchip_linux_defconfig"
+# Extra kernel config fragments to apply on top of defconfig
+config_fragments = [
+    "rk3588-server.config",
+]
+
+[uboot]
+source = "https://github.com/u-boot/u-boot.git"
+tag = "v2024.10"
+defconfig = "orangepi-5-plus-rk3588_defconfig"
+# Rockchip rkbin blobs needed for TPL/BL31
+rkbin_source = "https://github.com/rockchip-linux/rkbin.git"
+rkbin_branch = "master"
+
+[firmware]
+# Files to place in /boot relative to the board overlay directory
+dtb_path = "rockchip/rk3588-orangepi-5-plus.dtb"
+spi_flash = true
+emmc_boot = true
+
+[boot]
+loader = "extlinux"
+console = "ttyS2,1500000"
+root_part_label = "rootfs"
+extra_cmdline = "earlycon=uart8250,mmio32,0xfeb50000 console=ttyFIQ0"
+
+[network]
+# Default network interfaces to configure via OpenRC
+interfaces = ["eth0", "eth1"]
