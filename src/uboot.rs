@@ -127,7 +127,10 @@ fn build_uboot(
     if !chroot_dir.join("etc/alpine-release").exists() {
         setup_chroot(&chroot_dir, minirootfs, alpine_version, extra_repos)?;
     }
-    apk_add(&chroot_dir, &["gcc", "make", "bison", "flex", "python3", "python3-dev", "py3-setuptools", "swig", "git", "openssl-dev"])?;
+    // swig excluded: it causes SWIG 4.3 to regenerate libfdt_wrap.c with an
+    // inconsistent API (3-arg declaration, 2-arg calls). pylibfdt is disabled
+    // below via scripts/config; swig is not needed for the U-Boot binary.
+    apk_add(&chroot_dir, &["gcc", "make", "bison", "flex", "python3", "python3-dev", "py3-setuptools", "git", "openssl-dev"])?;
 
     // Clone U-Boot (skip if already present from a previous run)
     if !chroot_dir.join("build/uboot/.git").exists() {
@@ -168,17 +171,23 @@ fn build_uboot(
         format!(
             "cd /build/uboot && \
              make {defconfig} && \
+             scripts/config --disable PYLIBFDT && make olddefconfig && \
              BL31=$({bl31}) && \
              ROCKCHIP_TPL=$({tpl}) && \
              [ -n \"$BL31\" ] || {{ echo 'BL31 blob not found in rkbin'; exit 1; }} && \
              [ -n \"$ROCKCHIP_TPL\" ] || {{ echo 'ROCKCHIP_TPL blob not found in rkbin'; exit 1; }} && \
-             make -j$(nproc) NO_PYTHON_BINDING=1 BL31=$BL31 ROCKCHIP_TPL=$ROCKCHIP_TPL",
+             make -j$(nproc) BL31=$BL31 ROCKCHIP_TPL=$ROCKCHIP_TPL",
             defconfig = defconfig,
             bl31 = bl31_cmd,
             tpl = tpl_cmd,
         )
     } else {
-        format!("cd /build/uboot && make {defconfig} && make -j$(nproc) NO_PYTHON_BINDING=1", defconfig = defconfig)
+        format!(
+            "cd /build/uboot && make {defconfig} && \
+             scripts/config --disable PYLIBFDT && make olddefconfig && \
+             make -j$(nproc)",
+            defconfig = defconfig,
+        )
     };
     info!("Building U-Boot with defconfig: {}", defconfig);
     run_in_chroot(&chroot_dir, &build_cmd).context("U-Boot build failed")?;
