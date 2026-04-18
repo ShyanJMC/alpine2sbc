@@ -127,7 +127,7 @@ fn build_uboot(
     if !chroot_dir.join("etc/alpine-release").exists() {
         setup_chroot(&chroot_dir, minirootfs, alpine_version, extra_repos)?;
     }
-    apk_add(&chroot_dir, &["gcc", "make", "bison", "flex", "python3", "py3-setuptools", "swig", "git", "openssl-dev"])?;
+    apk_add(&chroot_dir, &["gcc", "make", "bison", "flex", "python3", "python3-dev", "py3-setuptools", "swig", "git", "openssl-dev"])?;
 
     // Clone U-Boot (skip if already present from a previous run)
     if !chroot_dir.join("build/uboot/.git").exists() {
