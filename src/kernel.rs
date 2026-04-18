@@ -142,10 +142,17 @@ fn build_kernel(
         )
         .context("Failed to generate kernel defconfig")?;
 
-        // 4. Apply config fragments, then re-run olddefconfig
+    } else {
+        info!("Resuming existing chroot at {} — skipping setup/clone/defconfig (use -d to start fresh)", chroot_dir.display());
+    }
+
+    // Always re-apply config fragments before building.
+    // merge_config.sh -m is idempotent — safe on both fresh and resumed builds.
+    // This ensures fragment changes (e.g. disabling a driver) take effect without -d.
+    if !fragments.is_empty() {
+        info!("Applying {} config fragment(s)…", fragments.len());
         for frag in &fragments {
             if let Some(src) = board.resolve_fragment(frag) {
-                // Use only the basename inside kernel-src to avoid nested dir issues
                 let basename = std::path::Path::new(frag)
                     .file_name()
                     .with_context(|| format!("Fragment path has no filename: {}", frag))?;
@@ -166,8 +173,6 @@ fn build_kernel(
         }
         run_in_chroot(&chroot_dir, "cd /build/kernel-src && make ARCH=arm64 olddefconfig")
             .context("olddefconfig failed")?;
-    } else {
-        info!("Resuming existing chroot at {} — skipping setup/clone/defconfig (use -d to start fresh)", chroot_dir.display());
     }
 
     // 5. Build kernel image, modules, and DTBs
