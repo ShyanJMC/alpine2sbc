@@ -127,10 +127,19 @@ fn build_uboot(
     if !chroot_dir.join("etc/alpine-release").exists() {
         setup_chroot(&chroot_dir, minirootfs, alpine_version, extra_repos)?;
     }
-    // swig excluded: it causes SWIG 4.3 to regenerate libfdt_wrap.c with an
-    // inconsistent API (3-arg declaration, 2-arg calls). pylibfdt is disabled
-    // below via scripts/config; swig is not needed for the U-Boot binary.
-    apk_add(&chroot_dir, &["gcc", "make", "bison", "flex", "python3", "python3-dev", "py3-setuptools", "git", "openssl-dev"])?;
+    // py3-libfdt required: binman adds tools/ to sys.path; tools/libfdt/ (C sources only,
+    // no __init__.py) is shadowed as an empty namespace package by Python 3. py3-libfdt
+    // installs site-packages/libfdt.py (a real file) which Python finds first and which
+    // defines QUIET_NOTFOUND = 1 (required by tools/dtoc/fdt.py at the BINMAN step).
+    // swig excluded: SWIG 4.3 would regenerate pylibfdt_wrap.c with incompatible 3-arg API.
+    apk_add(&chroot_dir, &["bash", "gcc", "make", "bison", "flex", "python3", "python3-dev", "py3-setuptools", "py3-pip", "py3-libfdt", "git", "openssl-dev", "util-linux-dev", "gnutls-dev"])?;
+    // py3-pyelftools not packaged in Alpine edge; install via pip (binman needs it for ELF parsing)
+    run_in_chroot(&chroot_dir, "pip install --break-system-packages --quiet pyelftools")
+        .context("Failed to install pyelftools via pip")?;
+
+    // setuptools >= 82 dropped pkg_resources (used by tools/binman/control.py).
+    // Write a minimal shim to whichever site-packages exists in the chroot.
+    write_pkg_resources_shim(&chroot_dir)?;
 
     // Clone U-Boot (skip if already present from a previous run)
     if !chroot_dir.join("build/uboot/.git").exists() {
@@ -171,7 +180,6 @@ fn build_uboot(
         format!(
             "cd /build/uboot && \
              make {defconfig} && \
-             scripts/config --disable PYLIBFDT && make olddefconfig && \
              BL31=$({bl31}) && \
              ROCKCHIP_TPL=$({tpl}) && \
              [ -n \"$BL31\" ] || {{ echo 'BL31 blob not found in rkbin'; exit 1; }} && \
@@ -183,9 +191,7 @@ fn build_uboot(
         )
     } else {
         format!(
-            "cd /build/uboot && make {defconfig} && \
-             scripts/config --disable PYLIBFDT && make olddefconfig && \
-             make -j$(nproc)",
+            "cd /build/uboot && make {defconfig} && make -j$(nproc)",
             defconfig = defconfig,
         )
     };
@@ -205,6 +211,41 @@ fn build_uboot(
     } else {
         bail!("U-Boot build finished but no output blobs found in {}", uboot_dir.display())
     }
+}
+
+/// Write a minimal pkg_resources shim into the chroot's site-packages.
+/// setuptools >= 82.0 dropped pkg_resources; binman uses resource_string + resource_listdir.
+fn write_pkg_resources_shim(chroot_dir: &Path) -> Result<()> {
+    let site_packages = std::fs::read_dir(chroot_dir.join("usr/lib"))
+        .context("Failed to read chroot /usr/lib")?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with("python"))
+        .map(|e| e.path().join("site-packages"))
+        .find(|p| p.is_dir())
+        .context("No Python site-packages dir found in chroot")?;
+
+    let shim = site_packages.join("pkg_resources.py");
+    if shim.exists() {
+        return Ok(());
+    }
+    std::fs::write(&shim, concat!(
+        "import importlib, os as _os\n",
+        "def _d(pkg):\n",
+        "    for i in range(len(str(pkg).split('.')),0,-1):\n",
+        "        p='.'.join(str(pkg).split('.')[:i])\n",
+        "        try:\n",
+        "            m=importlib.import_module(p)\n",
+        "            d=getattr(m,'__path__',None)\n",
+        "            if d: return d[0]\n",
+        "            f=getattr(m,'__file__',None)\n",
+        "            if f: return _os.path.dirname(f)\n",
+        "        except ImportError: pass\n",
+        "    raise ImportError(pkg)\n",
+        "def resource_string(pkg,name):\n",
+        "    with open(_os.path.join(_d(pkg),name),'rb') as f: return f.read()\n",
+        "def resource_listdir(pkg,name):\n",
+        "    return _os.listdir(_os.path.join(_d(pkg),name))\n",
+    )).with_context(|| format!("Failed to write pkg_resources shim to {}", shim.display()))
 }
 
 /// Return `find` shell commands that resolve BL31 and ROCKCHIP_TPL blobs inside /build/rkbin.
