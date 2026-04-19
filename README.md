@@ -17,7 +17,7 @@ Handles kernel compilation (in a QEMU-emulated aarch64 chroot), U-Boot integrati
 | `qemu-aarch64-static` | aarch64 emulation in chroot | `qemu-user-static` |
 | `bwrap` | Rootless chroot | `bubblewrap` |
 | `sfdisk` | Partition raw image | `util-linux` |
-| `mke2fs` | Create ext4 from directory | `e2fsprogs` |
+| `mke2fs`, `debugfs` | Create ext4 from directory; fix inode modes | `e2fsprogs` |
 | `mkfs.vfat` | Create boot partition | `dosfstools` |
 | `mcopy` | Copy files into vfat image | `mtools` |
 | `dd`, `truncate`, `sha256sum` | Image ops + checksums | coreutils |
@@ -173,13 +173,30 @@ ssh_keys      = ["ssh-ed25519 BBBB... ci@server"]
 
 **Generate a password hash:**
 
+The `password_hash` field expects a SHA-512 crypt hash — the `$6$...` format produced by the commands below. Copy the **entire output string** (starting with `$6$`) and paste it as the field value.
+
 ```bash
-# SHA-512 (recommended)
+# openssl — available everywhere, no extra packages needed
 openssl passwd -6 'yourpassword'
 
-# Interactive (hides password from shell history)
+# Interactive form — password never appears in shell history (recommended)
 openssl passwd -6
+
+# Python 3 — interactive, no extra packages needed
+python3 -c "import crypt, getpass; print(crypt.crypt(getpass.getpass(), crypt.mksalt(crypt.METHOD_SHA512)))"
+
+# mkpasswd — same format; requires the 'whois' package (Debian/Ubuntu)
+#            or 'mkpasswd' package (Arch/Manjaro)
+mkpasswd -m sha-512 'yourpassword'
 ```
+
+Example output (do not use this — generate your own):
+
+```
+$6$rounds=10000$somesalt$abc123...longstring...
+```
+
+Paste the full `$6$...` string as the `password_hash` value in `config.toml`. The password is never stored in plain text in the image — only this hash is written to `/etc/shadow`.
 
 **Field details:**
 
@@ -1019,6 +1036,16 @@ See `boards/orangepi5plus/board.toml` for a complete example.
 
 ## Current status
 
-Phase 3 (kernel build) is actively being tested. All supporting modules for phases 4–7 are implemented and unit-tested. End-to-end wiring of new features (signing, CVE check, flash, health checks, firstboot, config inheritance, variants) is pending.
+| Phase | Status |
+|---|---|
+| 1 — validate | Works |
+| 2 — prepare | Works |
+| 3 — kernel build | Works — kernel compiles fully |
+| 4 — U-Boot | In progress — build reaches compilation stage |
+| 5 — rootfs | Untested |
+| 6 — image | In progress — partition + vfat boot works; ext4 rootfs population fix applied |
+| 7 — publish | Untested |
 
-See `CLAUDE.md` for implementation notes and architectural decisions.
+All supporting modules (signing, CVE check, flash, health checks, firstboot, config inheritance, variants) are implemented and unit-tested. End-to-end wiring pending.
+
+See `CLAUDE.md` for implementation notes, architectural decisions, and known issue fixes.

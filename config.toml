@@ -20,8 +20,23 @@ timezone = "America/Buenos_Aires"
 [user]
 # Non-root user to create
 name = "admin"
-# Password hash (generate with: openssl passwd -6 'your_password')
-# Or use plaintext with password_plain (less secure, stored in config)
+#
+# Password hash — generate with one of these commands, then paste the full output below:
+#
+#   openssl passwd -6 'yourpassword'
+#       → prints $6$<salt>$<hash>  (SHA-512, most portable)
+#
+#   python3 -c "import crypt,getpass; print(crypt.crypt(getpass.getpass(), crypt.mksalt(crypt.METHOD_SHA512)))"
+#       → prompts for password interactively, never echoes it
+#
+#   mkpasswd -m sha-512 'yourpassword'
+#       → same format; requires 'whois' package (Debian/Ubuntu) or 'mkpasswd' (Arch)
+#
+# Paste the full $6$... string (including the leading $6$) as the value below.
+# Do NOT wrap it in quotes beyond the TOML string delimiters.
+# To avoid leaking the password in shell history, prefer the interactive form:
+#   openssl passwd -6        (prompts twice, no argument)
+#
 password_hash = "$6$rounds=10000$saltsalt$hashhashhashhash"
 # Groups the user belongs to
 groups = ["wheel", "audio", "video", "netdev"]
