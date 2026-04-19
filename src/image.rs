@@ -1,6 +1,7 @@
 use anyhow::{bail, Context, Result};
 use log::info;
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use crate::board::{GenericBoard, PartitionsConfig};
@@ -35,7 +36,7 @@ pub fn create_image(
     write_partition_table(&img_path, &parts, size_mib)?;
 
     // 3. Populate boot partition (vfat)
-    populate_boot_partition(workdir, &img_path, &parts, rootfs_dir)?;
+    populate_boot_partition(workdir, &img_path, &parts, rootfs_dir, board)?;
 
     // 4. Populate rootfs partition
     populate_rootfs_partition(
@@ -87,7 +88,9 @@ fn write_partition_table(img: &Path, parts: &PartitionsConfig, total_mib: u32) -
         .filter(|p| p.size_mib > 0)
         .map(|p| p.size_mib * 1024 * 1024 / sector_size)
         .sum();
-    let fill_sectors = total_sectors.saturating_sub(start_sector + fixed_sectors);
+    // GPT reserves 33 sectors at the end (32 backup partition entries + 1 backup header)
+    let gpt_tail: u64 = if parts.scheme.eq_ignore_ascii_case("gpt") { 33 } else { 0 };
+    let fill_sectors = total_sectors.saturating_sub(start_sector + fixed_sectors + gpt_tail);
 
     for part in &parts.parts {
         let size_sectors = if part.size_mib == 0 { fill_sectors } else { part.size_mib * 1024 * 1024 / sector_size };
@@ -132,6 +135,7 @@ fn populate_boot_partition(
     img: &Path,
     parts: &PartitionsConfig,
     rootfs_dir: &Path,
+    board: &GenericBoard,
 ) -> Result<()> {
     let boot_part = parts
         .parts
@@ -143,14 +147,50 @@ fn populate_boot_partition(
     let boot_img = workdir.join("boot.img");
     let boot_src = rootfs_dir.join("boot");
 
-    // Create vfat image
+    // Create vfat image — remove stale file first; mkfs.vfat -C refuses to overwrite
+    if boot_img.exists() {
+        std::fs::remove_file(&boot_img).context("remove stale boot.img")?;
+    }
     let size_str = size_kib.to_string();
     let boot_img_str = boot_img.to_str().context("Non-UTF8 boot.img path")?;
     run("mkfs.vfat", &["-n", "BOOT", "-C", boot_img_str, size_str.as_str()], None)
         .context("mkfs.vfat failed")?;
 
     if boot_src.exists() {
-        copy_into_vfat(&boot_img, &boot_src, "")?;
+        // Copy top-level files only (vmlinuz-*, initramfs-*, etc.) — skip subdirs
+        for entry in std::fs::read_dir(&boot_src).context("read boot dir")? {
+            let entry = entry?;
+            if entry.file_type()?.is_file() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                let src_str = entry.path().to_str().context("Non-UTF8 boot file")?.to_string();
+                let dest = format!("::{}", name);
+                run("mcopy", &["-i", boot_img_str, src_str.as_str(), dest.as_str()], None)
+                    .with_context(|| format!("mcopy failed for boot/{}", name))?;
+            }
+        }
+
+        // Copy extlinux/ directory
+        let extlinux_src = boot_src.join("extlinux");
+        if extlinux_src.exists() {
+            run("mmd", &["-i", boot_img_str, "::extlinux"], None).ok();
+            copy_into_vfat(&boot_img, &extlinux_src, "::extlinux/")?;
+        }
+
+        // Copy only the board-specific DTB — the full dtbs/ tree can be 100+ MiB
+        let dts = board.dts().unwrap_or(board.name());
+        let dtb_file = format!("{}.dtb", dts);
+        let dtb_src = boot_src.join("dtbs").join(board.name()).join(&dtb_file);
+        if dtb_src.exists() {
+            let dtb_dir_vfat = format!("::dtbs/{}", board.name());
+            run("mmd", &["-i", boot_img_str, "::dtbs"], None).ok();
+            run("mmd", &["-i", boot_img_str, dtb_dir_vfat.as_str()], None).ok();
+            let dest = format!("::dtbs/{}/{}", board.name(), dtb_file);
+            let src_str = dtb_src.to_str().context("Non-UTF8 dtb path")?;
+            run("mcopy", &["-i", boot_img_str, src_str, dest.as_str()], None)
+                .with_context(|| format!("mcopy failed for {}", dtb_src.display()))?;
+        } else {
+            info!("Board DTB not found at {} — skipping vfat DTB copy", dtb_src.display());
+        }
     }
 
     // dd boot.img into image at correct offset
@@ -218,13 +258,20 @@ fn populate_rootfs_partition(
     let size_blocks = size_mib * 1024; // 1KiB blocks
 
     let rootfs_img = workdir.join("rootfs.img");
+    if rootfs_img.exists() {
+        std::fs::remove_file(&rootfs_img).context("remove stale rootfs.img")?;
+    }
     let rootfs_img_str = rootfs_img.to_str().context("Non-UTF8 rootfs.img path")?;
     let rootfs_dir_str = rootfs_dir.to_str().context("Non-UTF8 rootfs dir path")?;
     let size_blocks_str = size_blocks.to_string();
 
     match fs_type {
         "ext4" | "ext3" | "ext2" => {
-            run(
+            // Some Alpine files (e.g. bbsuid) have mode 0111 — no read bit.
+            // mke2fs -d fails to open them. Temporarily add read/exec, then fix
+            // the ext4 inodes back to the correct mode with debugfs.
+            let patches = patch_unreadable_files(rootfs_dir)?;
+            let result = run(
                 "mke2fs",
                 &[
                     "-t",
@@ -237,8 +284,11 @@ fn populate_rootfs_partition(
                     size_blocks_str.as_str(),
                 ],
                 None,
-            )
-            .context("mke2fs -d failed")?;
+            );
+            restore_host_modes(&patches);
+            result.context("mke2fs -d failed")?;
+            restore_image_modes(&rootfs_img, rootfs_dir, &patches)
+                .context("debugfs mode restore failed")?;
         }
         other => bail!(
             "rootfs_type '{}' not supported for offline creation. Use ext4.",
@@ -248,6 +298,79 @@ fn populate_rootfs_partition(
 
     let offset = partition_offset_sectors(parts, "/")?;
     dd_into_image(&rootfs_img, img, offset)?;
+    Ok(())
+}
+
+// ── Permission patching for mke2fs -d ────────────────────────────────────────
+
+/// Walk rootfs, temporarily add read bits to files mke2fs can't open.
+/// Returns (path, original_mode) for each patched entry.
+fn patch_unreadable_files(rootfs: &Path) -> Result<Vec<(PathBuf, u32)>> {
+    let mut patches = Vec::new();
+    let mut stack = vec![rootfs.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir)
+            .with_context(|| format!("read_dir {}", dir.display()))?
+        {
+            let entry = entry?;
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path)
+                .with_context(|| format!("symlink_metadata {}", path.display()))?;
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let mode = meta.permissions().mode();
+            if meta.is_dir() {
+                let need = mode | 0o500; // owner r+x to list and traverse
+                if need != mode {
+                    patches.push((path.clone(), mode));
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(need))?;
+                }
+                stack.push(path);
+            } else {
+                let need = mode | 0o400; // owner read
+                if need != mode {
+                    patches.push((path.clone(), mode));
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(need))?;
+                }
+            }
+        }
+    }
+    Ok(patches)
+}
+
+/// Restore original permissions on the host filesystem (best-effort, no error).
+fn restore_host_modes(patches: &[(PathBuf, u32)]) {
+    for (path, mode) in patches {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(*mode));
+    }
+}
+
+/// Use debugfs to write correct modes back into the ext4 image inodes.
+fn restore_image_modes(image: &Path, rootfs_dir: &Path, patches: &[(PathBuf, u32)]) -> Result<()> {
+    if patches.is_empty() {
+        return Ok(());
+    }
+    let img_str = image.to_str().context("Non-UTF8 image path")?;
+    let mut cmds = String::new();
+    for (host_path, original_mode) in patches {
+        let rel = host_path
+            .strip_prefix(rootfs_dir)
+            .with_context(|| format!("path not under rootfs: {}", host_path.display()))?;
+        let img_path = format!("/{}", rel.to_string_lossy());
+        cmds.push_str(&format!("set_inode_field {} mode 0x{:04x}\n", img_path, original_mode));
+    }
+    let mut child = std::process::Command::new("debugfs")
+        .args(["-w", img_str, "-f", "/dev/stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .context("Failed to spawn debugfs (install e2fsprogs)")?;
+    child.stdin.as_mut().unwrap().write_all(cmds.as_bytes())?;
+    let output = child.wait_with_output().context("debugfs wait failed")?;
+    if !output.status.success() {
+        bail!("debugfs failed: {}", String::from_utf8_lossy(&output.stderr));
+    }
     Ok(())
 }
 
