@@ -82,13 +82,12 @@ fn install_kernel(rootfs: &Path, config: &Config, board: &GenericBoard, kernel: 
         std::fs::create_dir_all(&dtbs_dest)?;
         copy_dir_all(&kernel.dtb_dir, &dtbs_dest)?;
 
-        // Modules
+        // Modules — tarball was created with `tar -C kernel-modules .` so it contains
+        // ./lib/modules/VERSION/... — extract directly into rootfs, not into lib/modules.
         if let Some(ref tar) = kernel.modules_tar {
-            let modules_dir = rootfs.join("lib/modules");
-            std::fs::create_dir_all(&modules_dir)?;
             run_streaming(
                 "tar",
-                &["-xzf", tar.to_str().unwrap(), "-C", modules_dir.to_str().unwrap()],
+                &["-xzf", tar.to_str().unwrap(), "-C", rootfs.to_str().unwrap()],
                 None,
             )
             .context("Failed to extract modules.tar.gz")?;
@@ -283,37 +282,10 @@ fn configure_via_chroot(
         run_in_chroot(rootfs, "apk add --no-cache sudo").ok();
     }
 
-    // Create user
+    // Create user, set password, add to groups — done on host to avoid bwrap single-UID
+    // mapping: adduser chowns /home to the new UID which isn't mapped → EPERM inside bwrap.
     let user = config.effective_user().context("No user configured in [[users]] or [user]")?;
-    run_in_chroot(
-        rootfs,
-        &format!(
-            "adduser -D -s '{}' -G wheel '{}'",
-            user.shell, user.name
-        ),
-    )
-    .context("Failed to create user")?;
-
-    // Set password via temp file to avoid exposing credentials in logs
-    let chpasswd_tmp = rootfs.join("tmp/.chpasswd");
-    if let Some(ref hash) = user.password_hash {
-        std::fs::write(&chpasswd_tmp, format!("{}:{}", user.name, hash))
-            .context("Failed to write chpasswd temp file")?;
-        run_in_chroot(rootfs, "chpasswd -e < /tmp/.chpasswd && rm -f /tmp/.chpasswd")
-            .context("Failed to set password hash")?;
-    } else if let Some(ref plain) = user.password_plain {
-        std::fs::write(&chpasswd_tmp, format!("{}:{}", user.name, plain))
-            .context("Failed to write chpasswd temp file")?;
-        run_in_chroot(rootfs, "chpasswd < /tmp/.chpasswd && rm -f /tmp/.chpasswd")
-            .context("Failed to set plaintext password")?;
-    }
-
-    // Extra groups
-    for group in &user.groups {
-        if group != "wheel" {
-            run_in_chroot(rootfs, &format!("addgroup '{}' '{}'", user.name, group)).ok();
-        }
-    }
+    create_user_direct(rootfs, user).context("Failed to create user")?;
 
     // Privilege escalation config
     if use_doas {
@@ -330,24 +302,6 @@ fn configure_via_chroot(
             rootfs,
             "etc/sudoers.d/wheel",
             &format!("%wheel ALL=(ALL){} ALL\n", nopasswd),
-        )?;
-    }
-
-    // SSH authorized keys
-    if !user.ssh_keys.is_empty() {
-        let ssh_dir = rootfs.join(format!("home/{}/.ssh", user.name));
-        std::fs::create_dir_all(&ssh_dir)?;
-        let auth_keys_path = format!("home/{}/.ssh/authorized_keys", user.name);
-        let keys_content: String = user.ssh_keys.iter().map(|k| format!("{}\n", k)).collect();
-        write_file(rootfs, &auth_keys_path, &keys_content)?;
-        // Fix permissions via chroot
-        run_in_chroot(
-            rootfs,
-            &format!(
-                "chmod 700 /home/{u}/.ssh && chmod 600 /home/{u}/.ssh/authorized_keys \
-                 && chown -R {u}:{u} /home/{u}/.ssh",
-                u = user.name
-            ),
         )?;
     }
 
@@ -376,6 +330,119 @@ fn configure_via_chroot(
     }
 
     Ok(())
+}
+
+// ── User creation (host-side) ─────────────────────────────────────────────────
+
+fn create_user_direct(rootfs: &Path, user: &crate::config::UserConfig) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Find next UID >= 1000
+    let passwd_path = rootfs.join("etc/passwd");
+    let passwd_content = std::fs::read_to_string(&passwd_path).context("read etc/passwd")?;
+    let uid: u32 = passwd_content
+        .lines()
+        .filter_map(|l| l.split(':').nth(2)?.parse::<u32>().ok())
+        .filter(|&u| u >= 1000)
+        .max()
+        .map(|m| m + 1)
+        .unwrap_or(1000);
+    let gid = uid;
+
+    // Append primary group
+    append_file(rootfs, "etc/group",
+        &format!("{}:x:{}:{}\n", user.name, gid, user.name))?;
+
+    // Add to wheel + extra groups
+    let mut memberships = vec!["wheel".to_string()];
+    memberships.extend(user.groups.iter().filter(|g| *g != "wheel").cloned());
+    add_user_to_groups(rootfs, &user.name, &memberships)?;
+
+    // Append passwd entry
+    append_file(rootfs, "etc/passwd",
+        &format!("{}:x:{}:{}::/home/{}:{}\n",
+            user.name, uid, gid, user.name, user.shell))?;
+
+    // Append shadow entry
+    let days = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() / 86400;
+    let hash = if let Some(ref h) = user.password_hash {
+        h.clone()
+    } else if let Some(ref plain) = user.password_plain {
+        hash_password_host(plain).unwrap_or_else(|e| {
+            log::warn!("Cannot hash password ({e}) — account locked");
+            "!".to_string()
+        })
+    } else {
+        "!".to_string()
+    };
+    append_file(rootfs, "etc/shadow",
+        &format!("{}:{}:{}:0:99999:7:::\n", user.name, hash, days))?;
+
+    // Home directory
+    let home = rootfs.join(format!("home/{}", user.name));
+    std::fs::create_dir_all(&home)?;
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o750))?;
+
+    // SSH authorized_keys
+    if !user.ssh_keys.is_empty() {
+        let ssh_dir = home.join(".ssh");
+        std::fs::create_dir_all(&ssh_dir)?;
+        std::fs::set_permissions(&ssh_dir, std::fs::Permissions::from_mode(0o700))?;
+        let auth_keys = ssh_dir.join("authorized_keys");
+        let content: String = user.ssh_keys.iter().map(|k| format!("{}\n", k)).collect();
+        std::fs::write(&auth_keys, content)?;
+        std::fs::set_permissions(&auth_keys, std::fs::Permissions::from_mode(0o600))?;
+    }
+
+    Ok(())
+}
+
+/// Append `username` to the member list of each named group in `/etc/group`.
+fn add_user_to_groups(rootfs: &Path, username: &str, groups: &[String]) -> Result<()> {
+    let group_path = rootfs.join("etc/group");
+    let content = std::fs::read_to_string(&group_path).context("read etc/group")?;
+    let new_content: String = content.lines().map(|line| {
+        let name = line.split(':').next().unwrap_or("");
+        if groups.iter().any(|g| g == name) {
+            let last = line.rfind(':').unwrap_or(line.len());
+            let members = &line[last + 1..];
+            if members.split(',').any(|m| m == username) {
+                return line.to_string();
+            }
+            if members.is_empty() {
+                format!("{}:{}", &line[..last], username)
+            } else {
+                format!("{}:{},{}", &line[..last], members, username)
+            }
+        } else {
+            line.to_string()
+        }
+    }).collect::<Vec<_>>().join("\n");
+    let new_content = if new_content.ends_with('\n') { new_content } else { new_content + "\n" };
+    std::fs::write(&group_path, new_content)?;
+    Ok(())
+}
+
+/// Hash a plaintext password using `openssl passwd -6 -stdin` (SHA-512 crypt).
+fn hash_password_host(password: &str) -> Result<String> {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("openssl")
+        .args(["passwd", "-6", "-stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("spawn openssl passwd")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        write!(stdin, "{}", password)?;
+    }
+    let out = child.wait_with_output().context("openssl passwd")?;
+    anyhow::ensure!(out.status.success(), "openssl passwd failed");
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 // ── File helpers ──────────────────────────────────────────────────────────────
