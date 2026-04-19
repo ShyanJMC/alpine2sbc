@@ -107,6 +107,7 @@ fn build_kernel(
     let chroot_dir = workdir.join("chroot");
     let kern_src_dir = chroot_dir.join("build/kernel-src");
     let modules_dir  = chroot_dir.join("build/kernel-modules");
+    let modules_tar  = workdir.join("kernel-modules.tar.gz");
 
     let fresh = delete_chroot || !chroot_dir.exists() || !kern_src_dir.exists();
 
@@ -175,6 +176,20 @@ fn build_kernel(
             .context("olddefconfig failed")?;
     }
 
+    // Skip build if artifacts already exist (resume after successful prior run)
+    let image_path = kern_src_dir.join("arch/arm64/boot/Image");
+    if !fresh && image_path.exists() && modules_tar.exists() {
+        info!("Kernel already built — skipping build step (use -d to force rebuild)");
+        return Ok(KernelArtifacts {
+            version: detect_kernel_version(&modules_dir.join("lib/modules"))
+                .unwrap_or_else(|| "unknown".into()),
+            vmlinuz: image_path,
+            dtb_dir: kern_src_dir.join("arch/arm64/boot/dts/rockchip"),
+            modules_tar: Some(modules_tar),
+            apk_path: None,
+        });
+    }
+
     // 5. Build kernel image, modules, and DTBs
     info!("Building kernel (this will take a while)…");
     run_in_chroot(
@@ -191,7 +206,6 @@ fn build_kernel(
     )
     .context("modules_install failed")?;
 
-    let modules_tar = workdir.join("kernel-modules.tar.gz");
     run_streaming(
         "tar",
         &["-czf", modules_tar.to_str().unwrap(), "-C", modules_dir.to_str().unwrap(), "."],
