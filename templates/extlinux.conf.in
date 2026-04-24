@@ -1,4 +1,5 @@
+MENU LABEL Alpine Linux ({{BOARD_DISPLAY_NAME}})
 KERNEL /vmlinuz-{{BOARD_NAME}}
 INITRD /initramfs-{{BOARD_NAME}}
 FDT /dtbs/{{BOARD_NAME}}/{{DTB_FILE}}.dtb
-APPEND root=LABEL={{ROOT_LABEL}} rw rootwait {{CONSOLE}} {{EXTRA_CMDLINE}}
+APPEND root=LABEL={{ROOT_LABEL}} rootfstype={{ROOTFS_TYPE}} rw rootwait init=/sbin/openrc-init {{EXTRA_CMDLINE}} {{CONSOLE}}
