@@ -133,6 +133,12 @@ fn write_extlinux_conf(
         .set("BOARD_NAME", board.name())
         .set("DTB_FILE", dts)
         .set("ROOT_LABEL", root_label)
+        .set("ROOTFS_TYPE", config.image.rootfs_type.as_str())
+        // CONSOLE goes LAST in APPEND: Linux assigns /dev/console from the last `console=`
+        // token. For headless SBC builds the board's serial line must be the default, or
+        // kernel messages after init-handoff disappear into an unattached HDMI VT and
+        // operators only see the login prompt once getty spawns. Template order is fixed
+        // to EXTRA_CMDLINE then CONSOLE so the serial line wins.
         .set("CONSOLE", &format!("console={}", console))
         .set("EXTRA_CMDLINE", extra)
         .render(&tmpl);
@@ -147,8 +153,17 @@ fn write_extlinux_conf(
         .map(|l| if l.is_empty() { String::new() } else { format!("    {}", l) })
         .collect::<Vec<_>>()
         .join("\n");
+    // PROMPT 0 is critical on headless SBC deployments. Without it, syslinux-style
+    // bootloaders (some U-Boot distroboot forks included) render an interactive
+    // menu on the primary console and wait for a keypress or the TIMEOUT. On a
+    // serial console the operator must hit Enter to unblock boot; if the serial
+    // cable is detached (production install) the box sits at the extlinux prompt
+    // until TIMEOUT elapses. TIMEOUT=30 (= 3 seconds) + PROMPT 0 means "never
+    // show the prompt, auto-boot after 3 seconds regardless". The 3-second
+    // grace is still long enough for a human pressing Ctrl-C on a keyboard-
+    // attached board to break into U-Boot from the earlier boot stage if needed.
     let final_conf = format!(
-        "DEFAULT alpine\nTIMEOUT 30\nMENU TITLE Alpine Linux ({})\n\nLABEL alpine\n{}\n",
+        "DEFAULT alpine\nPROMPT 0\nTIMEOUT 30\nMENU TITLE Alpine Linux ({})\n\nLABEL alpine\n{}\n",
         board.display_name(),
         indented_body.trim_end(),
     );
@@ -171,13 +186,21 @@ fn configure_system_files(
     write_file(rootfs, "etc/hostname", &format!("{}\n", config.image.hostname))?;
 
     // /etc/hosts
+    //
+    // The 127.0.1.1 row is the Debian/Ubuntu convention for "name resolution for the
+    // machine's own hostname when no DNS is reachable". The FQDN must come first,
+    // then the short name — `hostname -f` picks the first name on that line. The
+    // previous format duplicated the short name in both slots, so `hostname -f`
+    // returned the short name and any service that logged FQDN (rsyslog forwarding,
+    // MTA helo, some OpenRC dependency probes) saw "opi5plus" instead of
+    // "opi5plus.localdomain" — some strict DKIM/SPF checks reject unqualified HELO.
     write_file(
         rootfs,
         "etc/hosts",
         &format!(
-            "127.0.0.1   localhost\n\
-             ::1         localhost\n\
-             127.0.1.1   {hn} {hn}\n",
+            "127.0.0.1   localhost.localdomain localhost\n\
+             ::1         localhost.localdomain localhost\n\
+             127.0.1.1   {hn}.localdomain {hn}\n",
             hn = config.image.hostname
         ),
     )?;
@@ -199,6 +222,17 @@ fn configure_system_files(
     let fstab = generate_fstab(board);
     write_file(rootfs, "etc/fstab", &fstab)?;
 
+    // Lock root account. Alpine minirootfs ships /etc/shadow with an EMPTY password
+    // field for root (`root::19365:...`). Several login paths — busybox login on a
+    // serial console, some PAM stacks with nullok enabled — treat an empty password
+    // as "no password required": hit Enter at the prompt and you're in as UID 0.
+    // Our securetty handling above explicitly adds the board's serial device to the
+    // allowlist so the admin user can login; that same change also makes the empty-
+    // password root login exploitable. We overwrite the field with "!" so all
+    // password-based root logins are rejected — operator logs in as the admin user
+    // and escalates via doas/sudo (configured above with wheel membership).
+    lock_root_account(rootfs)?;
+
     // /etc/resolv.conf
     let ns = config
         .network
@@ -215,28 +249,237 @@ fn configure_system_files(
     let ifaces = generate_interfaces(config, board);
     write_file(rootfs, "etc/network/interfaces", &ifaces)?;
 
+    // /etc/inittab — ensure a serial getty matches the board's console=
+    // Alpine's default inittab only spawns getty on tty1..tty6. Without a matching
+    // serial line, headless SBC deployments have no login prompt after boot.
+    //
+    // Note on the init system: we boot with `init=/sbin/openrc-init` on the kernel
+    // command line (see templates/extlinux.conf.in), so OpenRC is PID 1. It handles
+    // sysinit/boot/default runlevels natively and parses `::respawn:` lines from
+    // /etc/inittab for gettys. The `::sysinit:` and `::wait:` entries shipped by
+    // alpine-baselayout are ignored by openrc-init (it drives those runlevels
+    // itself), which is harmless but means the file stays shared with the busybox
+    // init fallback in case an operator removes the `init=` cmdline.
+    ensure_serial_getty(rootfs, &board.toml.boot.console)?;
+
+    // /etc/securetty — serial login for root. Alpine's default list covers ttyS0..ttyS3
+    // and tty1..tty8; boards using other consoles (ttyFIQ0 on Rockchip, ttyAMA* on AllWinner,
+    // ttyS4+ on some SoCs) get rejected with "Login incorrect" on the serial line without
+    // an entry. The extra_cmdline may reference additional consoles (e.g. ttyFIQ0), so scan
+    // it too.
+    let extra = board.toml.boot.extra_cmdline.as_deref().unwrap_or("");
+    ensure_securetty(rootfs, &board.toml.boot.console, extra)?;
+
     Ok(())
+}
+
+/// Append a `<tty>::respawn:/sbin/getty -L <baud> <tty> vt100` line to /etc/inittab
+/// if one doesn't already exist for the console device parsed from board.toml
+/// (format: `ttyS2,1500000` — device,baud).
+///
+/// Busybox getty positional args are `BAUD TTY [TERM]` (not `TTY BAUD`). The previous
+/// form `-L 0 <tty> <baud> vt100` set baud=0 (keep existing — unreliable on serial
+/// ports that boot at the wrong rate) and used the numeric baud string as TERM, which
+/// breaks ncurses/stty on the login session. Alpine's commented-out reference in the
+/// baselayout inittab is `getty -L 115200 ttyS0 vt100` — that's the shape we emit.
+fn ensure_serial_getty(rootfs: &Path, console: &str) -> Result<()> {
+    let (tty, baud) = match console.split_once(',') {
+        Some((t, b)) => (t.trim(), b.split(|c: char| !c.is_ascii_digit()).next().unwrap_or("115200")),
+        None => (console.trim(), "115200"),
+    };
+    if tty.is_empty() || tty.starts_with("tty") && tty.len() > 3 && tty.as_bytes()[3].is_ascii_digit() {
+        // tty1..tty6 already covered by default inittab; nothing to add.
+        return Ok(());
+    }
+    let inittab_path = rootfs.join("etc/inittab");
+    let existing = std::fs::read_to_string(&inittab_path).unwrap_or_default();
+    let marker = format!("{}::", tty);
+    if existing.lines().any(|l| l.trim_start().starts_with(&marker)) {
+        return Ok(());
+    }
+    let line = format!(
+        "\n# Serial console getty (added by alpine2sbc)\n{tty}::respawn:/sbin/getty -L {baud} {tty} vt100\n",
+        tty = tty,
+        baud = baud,
+    );
+    let new_content = if existing.is_empty() {
+        line
+    } else if existing.ends_with('\n') {
+        format!("{}{}", existing, line)
+    } else {
+        format!("{}\n{}", existing, line)
+    };
+    std::fs::write(&inittab_path, new_content)
+        .with_context(|| format!("write {}", inittab_path.display()))?;
+    Ok(())
+}
+
+/// Append any missing tty entry to /etc/securetty. Without this, `login` rejects
+/// root on consoles not in the default list (ttyFIQ0, ttyS4+, ttyAMA*…).
+fn ensure_securetty(rootfs: &Path, console: &str, extra_cmdline: &str) -> Result<()> {
+    // Collect candidates: primary board console + any `console=<dev>` token in extra_cmdline.
+    let primary = console.split(',').next().unwrap_or("").trim().to_string();
+    let mut wanted: Vec<String> = Vec::new();
+    if !primary.is_empty() {
+        wanted.push(primary);
+    }
+    for tok in extra_cmdline.split_whitespace() {
+        if let Some(rest) = tok.strip_prefix("console=") {
+            let dev = rest.split(',').next().unwrap_or("").trim();
+            if !dev.is_empty() {
+                wanted.push(dev.to_string());
+            }
+        }
+    }
+    if wanted.is_empty() {
+        return Ok(());
+    }
+
+    let securetty_path = rootfs.join("etc/securetty");
+    let mut existing = std::fs::read_to_string(&securetty_path).unwrap_or_default();
+    let mut changed = false;
+    for dev in &wanted {
+        let already = existing.lines().any(|l| l.trim() == dev);
+        if !already {
+            if !existing.is_empty() && !existing.ends_with('\n') {
+                existing.push('\n');
+            }
+            existing.push_str(dev);
+            existing.push('\n');
+            changed = true;
+        }
+    }
+    if changed {
+        std::fs::write(&securetty_path, existing)
+            .with_context(|| format!("write {}", securetty_path.display()))?;
+    }
+    Ok(())
+}
+
+/// Overwrite the shadow line for `root` with `!` in the password slot — locks the
+/// account against any password-based login (serial, SSH with PermitRootLogin yes,
+/// local console). Preserves other fields with sane defaults: lastchg=today, min=0,
+/// max=99999 ("never expire"), warn=7.
+fn lock_root_account(rootfs: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = rootfs.join("etc/shadow");
+    let content = std::fs::read_to_string(&path).context("read etc/shadow")?;
+    let days = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() / 86400;
+    let mut found = false;
+    let lines: Vec<String> = content.lines().map(|l| {
+        if l.starts_with("root:") {
+            found = true;
+            format!("root:!:{}:0:99999:7:::", days)
+        } else {
+            l.to_string()
+        }
+    }).collect();
+    let mut new_content = lines.join("\n");
+    if !found {
+        new_content.push('\n');
+        new_content.push_str(&format!("root:!:{}:0:99999:7:::", days));
+    }
+    if !new_content.ends_with('\n') {
+        new_content.push('\n');
+    }
+    std::fs::write(&path, new_content)
+        .with_context(|| format!("write {}", path.display()))?;
+    // Pin 0640 — see the matching chmod in create_user_direct for the rationale.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640))
+        .context("chmod /etc/shadow 0640")?;
+    Ok(())
+}
+
+/// Ext4 volume label is capped at 16 bytes. `mke2fs -L <label>` silently truncates
+/// anything longer — so a 20-char `root_part_label` becomes a 16-char label on disk,
+/// and fstab's `LABEL=<full 20 chars>` lookup then misses. Truncate to match on both
+/// sides (mke2fs invocation + fstab emit) so the two stay in sync regardless of what
+/// operator put in board.toml.
+fn truncate_ext_label(raw: &str) -> String {
+    raw.chars().take(16).collect()
 }
 
 fn generate_fstab(board: &GenericBoard) -> String {
     let mut lines = String::from("# <device>   <mountpoint>   <fstype>   <options>   <dump>   <pass>\n");
+    // Alpine's baselayout ships a fstab with pseudo-fs entries (/tmp tmpfs, removable
+    // media stubs, etc.). We replace that file wholesale with this generator, so we
+    // must carry forward the entries applications actually rely on. /proc, /sys,
+    // /dev, /dev/pts and /dev/shm are mounted by the OpenRC sysinit runlevel without
+    // fstab help, but /tmp as tmpfs is not — without this entry every /tmp write
+    // lands on the rootfs partition, wears out SD cards faster and can fill the
+    // root partition when long-running services rotate logs or compile tools there.
+    lines.push_str("tmpfs       /tmp           tmpfs      nosuid,nodev,size=256M   0   0\n");
+    let root_part_label = &board.toml.boot.root_part_label;
     for part in board.partitions().parts {
         // FAT volume labels are stored uppercase (11-char 8.3 convention). Kernel
         // mount-by-label is case-sensitive, so vfat entries must match what mkfs.vfat
         // wrote — see the -n handling in src/image.rs::populate_boot_partition().
+        //
+        // For ext4 `/`: the GPT partition label and the ext4 volume label are two
+        // independent strings. `mke2fs -L` in image.rs is called with
+        // `board.toml.boot.root_part_label`, NOT with `part.label`. If those diverge
+        // (operator edits one without the other, or renames only the GPT label for
+        // cosmetic reasons), fstab's `LABEL=<part.label>` would resolve to nothing
+        // because blkid searches for the *filesystem* label, not the GPT label.
+        // Symptom: `mount -a` fails for / silently, localmount degrades, firstboot
+        // refuses to rerun with "cannot derive parent disk" because findmnt sees /
+        // as a kernel-mounted bind rather than a proper fstab entry. Use
+        // `root_part_label` for the `/` mountpoint specifically, keeping fstab in
+        // sync with the `-L` argument to mke2fs. Truncated to 16 bytes to match
+        // mke2fs's silent truncation.
         let label = if part.filesystem.eq_ignore_ascii_case("vfat")
             || part.filesystem.eq_ignore_ascii_case("fat")
         {
             part.label.to_ascii_uppercase().chars().take(11).collect::<String>()
+        } else if part.mountpoint == "/" {
+            truncate_ext_label(root_part_label)
         } else {
             part.label.clone()
         };
+        // vfat/fat: pass=0 is mandatory. Alpine's OpenRC fsck runs `fsck -A` at boot
+        // and will attempt `fsck.vfat`; if dosfstools isn't installed it drops into
+        // a maintenance prompt, which hangs headless SBC deployments. Pass 1 for /,
+        // 2 for other non-vfat mounts, 0 for vfat/fat regardless of mountpoint.
+        let is_fat = part.filesystem.eq_ignore_ascii_case("vfat")
+            || part.filesystem.eq_ignore_ascii_case("fat");
+        let pass = if is_fat {
+            "0"
+        } else if part.mountpoint == "/" {
+            "1"
+        } else {
+            "2"
+        };
+        // Mount options:
+        //   - /boot (vfat): `nofail` — if the FAT partition is ever corrupt or the
+        //     volume label is wrong, OpenRC's localmount otherwise fails the whole
+        //     boot sequence into a maintenance shell. Headless SBCs can't recover
+        //     from that without a serial console. nofail lets the system still come
+        //     up multi-user so the operator can SSH in and fix /boot.
+        //     `umask=0022` keeps world-readable permissions on DTBs and extlinux.conf
+        //     (default vfat mount leaves them 0755/0644 which is already fine, but
+        //     pinning avoids a kernel that changes default vfat umask).
+        //   - non-vfat /: keep `defaults`; ext4 defaults include rw,relatime which is
+        //     what we want on SD/eMMC to reduce wear.
+        //   - other non-vfat mounts: `defaults` too.
+        let opts: &str = if is_fat {
+            "defaults,nofail,noatime,umask=0022"
+        } else if part.mountpoint == "/" {
+            // noatime cuts SD/eMMC write amplification; errors=remount-ro turns a
+            // read error into a safer degraded-boot rather than a panic loop.
+            "defaults,noatime,errors=remount-ro"
+        } else {
+            "defaults,noatime"
+        };
         lines.push_str(&format!(
-            "LABEL={label}   {mp}   {fs}   defaults   0   {pass}\n",
+            "LABEL={label}   {mp}   {fs}   {opts}   0   {pass}\n",
             label = label,
             mp = part.mountpoint,
             fs = part.filesystem,
-            pass = if part.mountpoint == "/" { "1" } else { "2" },
+            opts = opts,
+            pass = pass,
         ));
     }
     lines
@@ -253,15 +496,49 @@ fn generate_interfaces(config: &Config, board: &GenericBoard) -> String {
 
     if let Some(ref net) = config.network {
         if let Some(ref ifaces) = net.interfaces {
-            for (iface, mode) in ifaces {
-                match mode.as_str() {
-                    Some("dhcp") => {
+            for (iface, value) in ifaces {
+                // Accept a plain mode string ("dhcp") OR a table with keys
+                // { mode, address, netmask, gateway, dns }. The fallback branch before
+                // this patch silently rewrote every non-"dhcp" entry (including static
+                // IPs) as DHCP, so a user's static config was ignored and the box
+                // re-DHCP'd on boot — often onto the wrong subnet.
+                if let Some(mode) = value.as_str() {
+                    match mode {
+                        "dhcp" | "auto" => {
+                            out.push_str(&format!("auto {iface}\niface {iface} inet dhcp\n\n"));
+                        }
+                        "manual" => {
+                            out.push_str(&format!("auto {iface}\niface {iface} inet manual\n\n"));
+                        }
+                        other => {
+                            log::warn!(
+                                "network.interfaces.{iface} mode '{other}' not recognised; falling back to dhcp"
+                            );
+                            out.push_str(&format!("auto {iface}\niface {iface} inet dhcp\n\n"));
+                        }
+                    }
+                } else if let Some(tbl) = value.as_table() {
+                    let mode = tbl.get("mode").and_then(|v| v.as_str()).unwrap_or("dhcp");
+                    if mode == "static" {
+                        let addr = tbl.get("address").and_then(|v| v.as_str()).unwrap_or("");
+                        let netmask = tbl.get("netmask").and_then(|v| v.as_str());
+                        let gateway = tbl.get("gateway").and_then(|v| v.as_str());
+                        out.push_str(&format!("auto {iface}\niface {iface} inet static\n"));
+                        if !addr.is_empty() {
+                            out.push_str(&format!("    address {addr}\n"));
+                        }
+                        if let Some(nm) = netmask {
+                            out.push_str(&format!("    netmask {nm}\n"));
+                        }
+                        if let Some(gw) = gateway {
+                            out.push_str(&format!("    gateway {gw}\n"));
+                        }
+                        out.push('\n');
+                    } else {
                         out.push_str(&format!("auto {iface}\niface {iface} inet dhcp\n\n"));
                     }
-                    _ => {
-                        // Static or complex — best effort
-                        out.push_str(&format!("auto {iface}\niface {iface} inet dhcp\n\n"));
-                    }
+                } else {
+                    out.push_str(&format!("auto {iface}\niface {iface} inet dhcp\n\n"));
                 }
             }
         }
@@ -295,13 +572,71 @@ fn configure_via_chroot(
     // apk update
     run_in_chroot(rootfs, "apk update")?;
 
-    // Install all packages
-    let pkgs = config.packages.all_packages();
-    if !pkgs.is_empty() {
-        let pkg_str = pkgs.join(" ");
-        run_in_chroot(rootfs, &format!("apk add --no-cache {}", pkg_str))
-            .context("Package installation failed")?;
+    // Bootable-baseline packages. These are not optional: without them the image
+    // either panics at init (no alpine-base/openrc), stalls at rootfs mount
+    // (no mmc/nvme kmods bundled by mkinitfs), halts at fsck prompt (no dosfstools
+    // for the vfat /boot), fails firstboot resize (no util-linux/e2fsprogs-extra),
+    // or cannot regenerate machine-id (no dbus). Union with the user's list so
+    // duplicates are harmless.
+    const BASELINE: &[&str] = &[
+        "alpine-base",
+        "openrc",
+        "busybox-initscripts",
+        "mkinitfs",
+        "util-linux",
+        "sfdisk",
+        "gptfdisk",
+        "parted",
+        "e2fsprogs",
+        "e2fsprogs-extra",
+        "dosfstools",
+        "dbus",
+        "openssh",
+        // tzdata — /etc/localtime is a symlink into /usr/share/zoneinfo/; without this
+        // package the target is missing and every libc tz call falls back to UTC silently.
+        "tzdata",
+        // ifupdown-ng — /etc/init.d/networking is a stub that invokes ifup/ifdown.
+        // Without one of ifupdown/ifupdown-ng, `rc-service networking start` exits 1
+        // and sshd (which `need net`) never starts. We pick ifupdown-ng because the
+        // default /etc/network/interfaces syntax we emit (inet dhcp / inet static with
+        // indented address/netmask/gateway) is the ifupdown-ng dialect; classic
+        // ifupdown would parse it but log warnings for unknown keywords.
+        "ifupdown-ng",
+    ];
+    let mut all: Vec<String> = BASELINE.iter().map(|s| s.to_string()).collect();
+    all.extend(config.packages.all_packages());
+    // Device-manager service files. Alpine splits the binary (`eudev` or `busybox`
+    // providing `mdev`) from the OpenRC init scripts (`eudev-openrc`, `mdev-openrc`).
+    // If only the binary package is listed, `rc-update add udev sysinit` below
+    // silently no-ops because /etc/init.d/udev doesn't exist — the boot then runs
+    // without a device manager at all. Symptoms:
+    //   - No /dev/disk/by-label/ symlinks → initramfs can still mount root via
+    //     blkid scan, but userspace mounts by LABEL= in fstab race with a half-
+    //     populated /dev; /boot sometimes fails to mount.
+    //   - `allow-hotplug` in /etc/network/interfaces never fires (needs a udev/
+    //     mdev event pipeline), so a cable plugged in after boot doesn't bring
+    //     the NIC up.
+    //   - `rc-service networking start` waits 30–60s on DHCP timeouts for any
+    //     interface marked `auto` where the link-state hasn't been signalled.
+    // Decide based on what the user explicitly asked for; default to `mdev` when
+    // nothing is specified because it adds the smallest footprint and the
+    // `busybox` binary is already in BASELINE.
+    let wants_eudev = all.iter().any(|p| p == "eudev" || p == "eudev-openrc");
+    if wants_eudev {
+        if !all.iter().any(|p| p == "eudev-openrc") {
+            all.push("eudev-openrc".to_string());
+        }
+    } else if !all.iter().any(|p| p == "mdev-openrc" || p == "busybox-mdev-openrc") {
+        // mdev-openrc is the current package name on Alpine edge; older branches
+        // shipped it as `busybox-mdev-openrc`. apk resolves either transparently
+        // on edge because of `provides=`, so listing one is enough.
+        all.push("mdev-openrc".to_string());
     }
+    all.sort();
+    all.dedup();
+    let pkg_str = all.join(" ");
+    run_in_chroot(rootfs, &format!("apk add --no-cache {}", pkg_str))
+        .context("Package installation failed")?;
 
     // doas or sudo
     let use_doas = config.sudo.use_doas;
@@ -318,13 +653,22 @@ fn configure_via_chroot(
 
     // Privilege escalation config
     if use_doas {
+        // Alpine's doas package ships `/etc/doas.conf` as the single, canonical rule
+        // file. It does NOT source `/etc/doas.d/*.conf` — that directory is an
+        // OpenBSD-ism some distros add, not Alpine. Writing our rule to
+        // /etc/doas.d/wheel.conf looked plausible but silently produced an image
+        // where `doas` refused every escalation ("Operation not permitted") because
+        // the only rule it ever read was the stock "# See doas.conf(5)" comment.
+        // Append to /etc/doas.conf instead; we preserve whatever shipped so the
+        // upstream comment stays visible to operators.
         let permit = if config.sudo.require_password { "permit" } else { "permit nopass" };
-        let doas_dir = rootfs.join("etc/doas.d");
-        std::fs::create_dir_all(&doas_dir)?;
-        write_file(rootfs, "etc/doas.d/wheel.conf", &format!("{} :wheel\n", permit))?;
+        let mut body = String::from("# alpine2sbc: allow wheel group\n");
+        body.push_str(&format!("{} :wheel\n", permit));
         for rule in &config.sudo.extra_rules {
-            append_file(rootfs, "etc/doas.d/wheel.conf", &format!("{}\n", rule))?;
+            body.push_str(rule);
+            body.push('\n');
         }
+        append_file(rootfs, "etc/doas.conf", &body)?;
     } else {
         let nopasswd = if config.sudo.require_password { "" } else { " NOPASSWD:" };
         write_file(
@@ -334,7 +678,75 @@ fn configure_via_chroot(
         )?;
     }
 
-    // Enable services
+    // Baseline OpenRC services required for a usable boot. Each `rc-update add` is
+    // idempotent so overlap with user-requested services is harmless. Without these,
+    // /proc and /sys aren't mounted (sysinit/boot runlevels), /etc/hostname is not
+    // applied, the device manager doesn't populate /dev, and getty/sshd never start.
+    //
+    // Device manager selection — eudev or busybox-mdev, never both. If the user
+    // (or the baseline, transitively) installed `eudev`, running mdev at the same
+    // time causes a race for /dev nodes: two processes watching the same uevent
+    // stream both try to mknod, one wins, and `/dev/disk/by-label/rootfs` may
+    // be missing at the exact instant initramfs's nlplug-findfs probes for it.
+    // The symptom is identical to a wrong `root=LABEL=` — rootwait spins forever
+    // with no clear error. Pick the matching service set based on the package list.
+    let has_eudev = all.iter().any(|p| p == "eudev" || p == "eudev-openrc");
+    let mut baseline_sysinit: Vec<&str> = vec!["devfs", "dmesg"];
+    if has_eudev {
+        // eudev-openrc ships these three; they chain in the right order out of the
+        // box via their own depend() blocks. `udev-settle` is optional on some
+        // versions, but rc-update add is harmless if the service is missing.
+        baseline_sysinit.extend_from_slice(&["udev", "udev-trigger", "udev-settle"]);
+    } else {
+        baseline_sysinit.push("mdev");
+    }
+    // `hwdrivers` must come AFTER the device manager so coldplug kmod load sees
+    // the /sys hierarchy populated. OpenRC depend() handles that ordering itself,
+    // but keep it last in the list for readability.
+    baseline_sysinit.push("hwdrivers");
+
+    // `localmount` mounts everything in /etc/fstab that isn't virtual or the root fs.
+    // `urandom` restores the persistent entropy seed before any network/crypto
+    // service starts — firstboot.sh regenerates SSH host keys in the default
+    // runlevel, and if the CRNG still hasn't been seeded by that point (RK3588's
+    // HW RNG is enabled in the kernel but no userspace rngd runs by default) the
+    // generated keys can be predictable. `urandom` service runs very early in boot
+    // and feeds /var/lib/random-seed on shutdown, so subsequent boots inherit good
+    // entropy state. Alpine-baselayout ships a symlink for it in some versions but
+    // not all — adding explicitly protects against a layout change.
+    const BASELINE_BOOT: &[&str] = &[
+        "hostname", "modules", "sysctl", "hwclock", "swclock",
+        "bootmisc", "syslog", "localmount", "urandom",
+        // `networking` lives in the `boot` runlevel on a stock Alpine install
+        // (alpine-baselayout ships the symlink there). If we only put it in
+        // `default` the result is one of two silent failures depending on which
+        // baselayout version is pulled:
+        //   (a) `networking` ends up in BOTH `boot` and `default` → rc-service
+        //       runs it twice, the second invocation prints "WARNING: networking
+        //       has already been started" but also tears interfaces down and
+        //       brings them back up mid-boot if a dependency restarts, which
+        //       racewise breaks firstboot's resize (findmnt / lsblk probes
+        //       an interface-change udev burst and loses the rootfs PKNAME).
+        //   (b) `networking` is in `default` only → it starts AFTER sshd in the
+        //       same runlevel (OpenRC parallel=NO still allows alpha ordering)
+        //       and sshd's `need net` ends up waiting on a stale lo-only state,
+        //       first connection rejected until the next rc-service cycle.
+        // Adding to `boot` (rc-update is idempotent) keeps us compatible with
+        // either baselayout layout.
+        "networking",
+    ];
+    const BASELINE_DEFAULT: &[&str] = &["sshd"];
+    for svc in &baseline_sysinit {
+        run_in_chroot(rootfs, &format!("rc-update add '{}' sysinit", svc)).ok();
+    }
+    for svc in BASELINE_BOOT {
+        run_in_chroot(rootfs, &format!("rc-update add '{}' boot", svc)).ok();
+    }
+    for svc in BASELINE_DEFAULT {
+        run_in_chroot(rootfs, &format!("rc-update add '{}' default", svc)).ok();
+    }
+
+    // User-configured services
     let svcs = config.services.as_ref().map(|s| s.enable.as_slice()).unwrap_or(&[]);
     for svc in svcs {
         run_in_chroot(rootfs, &format!("rc-update add '{}' default", svc)).ok();
@@ -344,6 +756,21 @@ fn configure_via_chroot(
     // Image partitions are fixed-size; without this the rootfs stays at build size
     // when flashed to a larger medium and eventually fills up.
     install_firstboot(rootfs)?;
+
+    // mkinitfs features — Alpine default is "ata base ide scsi usb virtio ext4" which
+    // omits mmc/nvme/rockchip drivers. On SBC rootfs on SD/eMMC/NVMe the kernel then
+    // never finds the root device and rootwait hangs forever. Force a features= line
+    // that covers all common SBC storage paths before generating the initramfs.
+    let mkinitfs_conf_dir = rootfs.join("etc/mkinitfs");
+    std::fs::create_dir_all(&mkinitfs_conf_dir)?;
+    // `ata` covers PCIe SATA bridges (some RK3588 boards expose SATA via PCIe) and the
+    // JMicron-based USB-to-SATA adapters used when booting from an external disk.
+    // `virtio` lets the same image boot in QEMU for smoke-testing without a rebuild.
+    std::fs::write(
+        mkinitfs_conf_dir.join("mkinitfs.conf"),
+        "features=\"base ata mmc nvme usb scsi virtio ext4 squashfs keymap kms\"\n",
+    )
+    .context("write /etc/mkinitfs/mkinitfs.conf")?;
 
     // Generate initramfs
     info!("Generating initramfs inside rootfs chroot…");
@@ -356,6 +783,36 @@ fn configure_via_chroot(
         ),
     )
     .context("mkinitfs failed")?;
+
+    // Wipe any build-time machine-id that got committed during package install.
+    // alpine-baselayout / dbus / systemd-compat shims can each race to create
+    // /etc/machine-id or /var/lib/dbus/machine-id during `apk add`; if *any* of
+    // them writes one, that UUID is baked into the flashed image and every SD
+    // card cloned from the release has the same machine-id. Several services key
+    // off it: systemd journald (when compat is installed), avahi, dbus session
+    // cookies, NetworkManager DHCP client-id → all hosts end up claiming the same
+    // DHCP lease on a LAN, and avahi name-collision storms. firstboot.sh does
+    // regenerate the file, but `dbus-uuidgen --ensure=` is a no-op when the file
+    // already exists and contains 32 hex chars — the stale id survives firstboot.
+    // Truncating to empty (not deleting) is critical: dbus-uuidgen treats
+    // missing+empty differently from absent; empty is what it expects and fills.
+    let mid = rootfs.join("etc/machine-id");
+    if mid.exists() {
+        std::fs::write(&mid, b"")
+            .with_context(|| format!("wipe {}", mid.display()))?;
+    }
+    let dbus_mid = rootfs.join("var/lib/dbus/machine-id");
+    if dbus_mid.exists() || dbus_mid.is_symlink() {
+        std::fs::remove_file(&dbus_mid).ok();
+    }
+    // Also wipe random-seed — if it shipped pre-populated every device would
+    // boot with the same initial entropy pool, weakening ssh-keygen -A in
+    // firstboot on boards whose HW RNG (rockchip TRNG) hasn't seeded the CRNG
+    // before the urandom service consumes the saved seed.
+    let seed = rootfs.join("var/lib/misc/random-seed");
+    if seed.exists() {
+        std::fs::remove_file(&seed).ok();
+    }
 
     // Remove qemu-aarch64-static from final rootfs
     let qemu_path = rootfs.join("usr/bin/qemu-aarch64-static");
@@ -451,6 +908,17 @@ fn create_user_direct(rootfs: &Path, user: &crate::config::UserConfig) -> Result
     };
     append_file(rootfs, "etc/shadow",
         &format!("{}:{}:{}:0:99999:7:::\n", user.name, hash, days))?;
+    // Reset mode on /etc/shadow after the host append. Host umask leaves 0644 which
+    // leaks password hashes to every UID — and Alpine's login/sshd don't require
+    // 0640 for the password check to succeed, so the leak goes unnoticed until a
+    // security audit or a PAM/crypt path that *does* refuse 0644. Alpine-baselayout
+    // ships /etc/shadow as 0640 root:shadow; we don't touch ownership here (we can't
+    // chown without root on host), but we can at least tighten mode.
+    std::fs::set_permissions(
+        rootfs.join("etc/shadow"),
+        std::fs::Permissions::from_mode(0o640),
+    )
+    .context("chmod /etc/shadow 0640")?;
 
     // Home directory
     let home = rootfs.join(format!("home/{}", user.name));
@@ -472,9 +940,29 @@ fn create_user_direct(rootfs: &Path, user: &crate::config::UserConfig) -> Result
 }
 
 /// Append `username` to the member list of each named group in `/etc/group`.
+///
+/// If a requested group doesn't exist yet (common for Debian-style names like
+/// `netdev` which Alpine doesn't ship in its baseline), we used to silently drop
+/// the membership — the admin then asked "why can't I use X" and discovered
+/// their `groups` array in config.toml had been partly ignored. We now log a
+/// warning and auto-create the missing group with the next free GID in the
+/// 900-999 system range (Alpine convention: <100 core, 100-999 system, 1000+
+/// users). Known core groups (wheel/audio/video/plugdev/dialout/etc.) should
+/// already exist because their parent packages (eudev postinstall + baselayout)
+/// ran during `apk add` — a missing one here indicates a package set change.
 fn add_user_to_groups(rootfs: &Path, username: &str, groups: &[String]) -> Result<()> {
     let group_path = rootfs.join("etc/group");
     let content = std::fs::read_to_string(&group_path).context("read etc/group")?;
+
+    let existing_gids: std::collections::HashSet<u32> = content
+        .lines()
+        .filter_map(|l| l.split(':').nth(2).and_then(|s| s.parse::<u32>().ok()))
+        .collect();
+    let existing_names: std::collections::HashSet<&str> = content
+        .lines()
+        .map(|l| l.split(':').next().unwrap_or(""))
+        .collect();
+
     let new_content: String = content.lines().map(|line| {
         let name = line.split(':').next().unwrap_or("");
         if groups.iter().any(|g| g == name) {
@@ -492,7 +980,31 @@ fn add_user_to_groups(rootfs: &Path, username: &str, groups: &[String]) -> Resul
             line.to_string()
         }
     }).collect::<Vec<_>>().join("\n");
-    let new_content = if new_content.ends_with('\n') { new_content } else { new_content + "\n" };
+    let mut new_content = if new_content.ends_with('\n') { new_content } else { new_content + "\n" };
+
+    let mut next_gid: u32 = 900;
+    for g in groups {
+        if existing_names.contains(g.as_str()) {
+            continue;
+        }
+        while existing_gids.contains(&next_gid) && next_gid < 1000 {
+            next_gid += 1;
+        }
+        if next_gid >= 1000 {
+            log::warn!(
+                "group '{}' missing from /etc/group and no free GID in 900-999 range — skipping",
+                g
+            );
+            continue;
+        }
+        log::warn!(
+            "group '{}' missing from /etc/group; creating with GID {} and adding '{}'",
+            g, next_gid, username
+        );
+        new_content.push_str(&format!("{}:x:{}:{}\n", g, next_gid, username));
+        next_gid += 1;
+    }
+
     std::fs::write(&group_path, new_content)?;
     Ok(())
 }

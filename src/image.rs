@@ -39,6 +39,19 @@ pub fn create_image(
     populate_boot_partition(workdir, &img_path, &parts, rootfs_dir, board)?;
 
     // 4. Populate rootfs partition
+    //
+    // `user_name` threads through so populate_rootfs_partition can chown the user's
+    // home directory *inside the ext4 image* via `debugfs set_inode_field`.
+    // create_user_direct (src/rootfs.rs) runs on the host, so `std::fs::create_dir_all`
+    // stamps the build-user's UID/GID (e.g. 1000 of whoever ran the tool) onto
+    // /home/<user>/. mke2fs -d copies those host uids straight into the inode table.
+    // On the booted target, UID 1000 belongs to our created user — but only by luck.
+    // When host UID ≠ target UID the user cannot write their own home, and `sshd`'s
+    // default `StrictModes yes` rejects `~/.ssh/authorized_keys` because the file is
+    // not owned by the logging-in user — SSH key login fails at first boot with no
+    // clear error. Rewriting the inodes after mke2fs keeps the rootfs owned by
+    // root:root everywhere except /home/<user>.
+    let user_name = config.effective_user().map(|u| u.name.as_str());
     populate_rootfs_partition(
         workdir,
         &img_path,
@@ -46,6 +59,8 @@ pub fn create_image(
         rootfs_dir,
         config.image.rootfs_type.as_str(),
         size_mib,
+        &board.toml.boot.root_part_label,
+        user_name,
     )?;
 
     // 5. Write U-Boot blobs
@@ -96,12 +111,22 @@ fn write_partition_table(img: &Path, parts: &PartitionsConfig, total_mib: u32) -
     for part in &parts.parts {
         let size_sectors = if part.size_mib == 0 { fill_sectors } else { part.size_mib * 1024 * 1024 / sector_size };
         let type_uuid = partition_type_uuid(&part.part_type);
+        // Set the GPT LegacyBIOSBootable attribute on the /boot partition. Several
+        // U-Boot distro_bootcmd configurations only scan partitions with this bit
+        // set; without it the loader silently skips the partition and drops to the
+        // U-Boot prompt. The bit is harmless on configurations that ignore it.
+        let attrs = if part.mountpoint == "/boot" {
+            ", attrs=\"LegacyBIOSBootable\""
+        } else {
+            ""
+        };
         script.push_str(&format!(
-            "start={start}, size={size}, type={t}, name=\"{label}\"\n",
+            "start={start}, size={size}, type={t}, name=\"{label}\"{attrs}\n",
             start = start_sector,
             size = size_sectors,
             t = type_uuid,
             label = part.label,
+            attrs = attrs,
         ));
         start_sector += size_sectors;
     }
@@ -164,8 +189,20 @@ fn populate_boot_partition(
         .chars()
         .take(11)
         .collect();
-    run("mkfs.vfat", &["-n", &fat_label, "-C", boot_img_str, size_str.as_str()], None)
-        .context("mkfs.vfat failed")?;
+    // Force FAT32 with a 1 KiB cluster. Default auto-detection picks FAT16 for
+    // partitions under ~260 MiB, and older U-Boot FAT drivers handle FAT32 more
+    // reliably than FAT16 (especially wrt. long filenames / extlinux subdirs).
+    // The explicit `-s 2` (2 sectors/cluster = 1 KiB) keeps the cluster count
+    // above FAT32's 65525 minimum: at default `-s 8` on a 128 MiB partition
+    // mkfs.vfat produces ~32 K clusters, which is below the spec and causes some
+    // U-Boot FAT drivers (and fsck.vfat on verify) to reject the filesystem.
+    // 1 KiB clusters → ~131 K clusters, safely inside FAT32 range.
+    run(
+        "mkfs.vfat",
+        &["-F", "32", "-s", "2", "-n", &fat_label, "-C", boot_img_str, size_str.as_str()],
+        None,
+    )
+    .context("mkfs.vfat failed")?;
 
     if boot_src.exists() {
         // Copy top-level files only (vmlinuz-*, initramfs-*, etc.) — skip subdirs
@@ -215,6 +252,9 @@ fn copy_into_vfat(vfat_img: &Path, src_dir: &Path, prefix: &str) -> Result<()> {
     for entry in std::fs::read_dir(src_dir)? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().to_string();
+        // `prefix` is already an mtools-style path starting with "::" (e.g. "::extlinux/").
+        // For nested dirs we must extend that prefix, not reset back to the vfat root,
+        // or files in `foo/bar/` land as `::bar/…` instead of `::foo/bar/…`.
         let dest = if prefix.is_empty() {
             format!("::{}", name)
         } else {
@@ -222,9 +262,8 @@ fn copy_into_vfat(vfat_img: &Path, src_dir: &Path, prefix: &str) -> Result<()> {
         };
 
         if entry.file_type()?.is_dir() {
-            let mkdir_dest = format!("::{}", name);
-            run("mmd", &["-i", vfat_str, mkdir_dest.as_str()], None).ok();
-            let sub = format!("::{}/", name);
+            run("mmd", &["-i", vfat_str, dest.as_str()], None).ok();
+            let sub = format!("{}/", dest);
             copy_into_vfat(vfat_img, &entry.path(), &sub)?;
         } else {
             let src_str = entry
@@ -248,6 +287,8 @@ fn populate_rootfs_partition(
     rootfs_dir: &Path,
     fs_type: &str,
     total_mib: u32,
+    rootfs_label: &str,
+    user_name: Option<&str>,
 ) -> Result<()> {
     let rootfs_part = parts
         .parts
@@ -289,6 +330,12 @@ fn populate_rootfs_partition(
             // -b 1024 locks block size to 1KiB so `size_blocks_str` (our KiB count) is
             // interpreted correctly; Alpine's mke2fs.conf defaults to 4096, which would
             // create a rootfs 4× too large and overflow the partition.
+            // Ext4 volume label is max 16 bytes. mke2fs silently truncates longer
+            // labels, which then desyncs from /etc/fstab (see truncate_ext_label in
+            // src/rootfs.rs) and `root=LABEL=<full>` in extlinux.conf. Truncate here
+            // so the label on disk, in fstab, and on the kernel command line are
+            // byte-for-byte equal.
+            let trunc_label: String = rootfs_label.chars().take(16).collect();
             let result = run(
                 "mke2fs",
                 &[
@@ -297,7 +344,7 @@ fn populate_rootfs_partition(
                     "-b",
                     "1024",
                     "-L",
-                    "rootfs",
+                    trunc_label.as_str(),
                     "-d",
                     rootfs_dir_str,
                     rootfs_img_str,
@@ -309,6 +356,37 @@ fn populate_rootfs_partition(
             result.context("mke2fs -d failed")?;
             restore_image_modes(&rootfs_img, rootfs_dir, &patches)
                 .context("debugfs mode restore failed")?;
+            // Reset every inode in the image to root:root. mke2fs -d reads the host
+            // staging tree and stamps the *host* uid/gid (typically the non-root
+            // builder, e.g. 1000:1000) into the ext4 inode table. On the target
+            // that breaks three load-bearing things simultaneously:
+            //   1. setuid binaries (/bin/busybox, /usr/bin/doas, /usr/bin/sudo,
+            //      /bin/mount, /sbin/bbsuid) — the setuid bit grants EUID=owner,
+            //      and owner=1000 means no root escalation. `doas <cmd>` silently
+            //      runs as the unprivileged host-builder UID mapped to whoever
+            //      happens to exist at UID 1000 on the target (usually the admin
+            //      user we just created). Privilege escalation is completely
+            //      broken — tool looks like it "works" but never actually elevates.
+            //   2. ownership checks in login/PAM/sshd — /etc/shadow not owned by
+            //      root, /etc/ssh/sshd_config not owned by root. Alpine's login
+            //      pam stack warns about bad ownership and some PAM modules fail
+            //      closed.
+            //   3. service files under /etc/init.d/ not root-owned — OpenRC's
+            //      `rc` refuses to execute an init script that's world-writable
+            //      or owned by a non-root user when RC_VERBOSE is on; under
+            //      default settings it silently skips them.
+            // We sif uid/gid=0 on every inode, then chown_user_home_in_image
+            // runs after and overrides the /home/<user>/ subtree back to the
+            // real user's uid/gid.
+            chown_image_to_root(&rootfs_img, rootfs_dir)
+                .context("debugfs chown-to-root failed")?;
+            // Fix ownership of /home/<user> inside the ext4 image. See the comment
+            // in create_image() for the full rationale — short version: host UID
+            // leaks into target inodes, breaks sshd StrictModes + write perms.
+            if let Some(name) = user_name {
+                chown_user_home_in_image(&rootfs_img, rootfs_dir, name)
+                    .context("debugfs chown of /home failed")?;
+            }
         }
         other => bail!(
             "rootfs_type '{}' not supported for offline creation. Use ext4.",
@@ -364,6 +442,150 @@ fn restore_host_modes(patches: &[(PathBuf, u32)]) {
     for (path, mode) in patches {
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(*mode));
     }
+}
+
+/// Rewrite uid/gid on every inode under `/home/<user>/` inside the ext4 image so
+/// the account created by create_user_direct (src/rootfs.rs) actually owns its
+/// home directory on the booted target. Without this, mke2fs -d preserves the
+/// host build-user's UID/GID on the inodes (host runs as e.g. 1000; inside the
+/// image that UID may belong to a different account or to nobody at all), which
+/// breaks two things that both read like "SSH login suddenly stopped working":
+///   1. User cannot write /home/<user>/.foo — shell rc files, history, tmp.
+///   2. sshd with StrictModes=yes (Alpine default) rejects
+///      /home/<user>/.ssh/authorized_keys because the file is not owned by the
+///      user trying to log in. The error is silent client-side and only shows
+///      up in /var/log/messages as "Authentication refused: bad ownership".
+///
+/// We resolve the target UID/GID by parsing the rootfs's /etc/passwd: that file
+/// was appended by create_user_direct with the same UID we want baked into the
+/// inodes — keeping the two in sync avoids hard-coding 1000.
+fn chown_user_home_in_image(image: &Path, rootfs_dir: &Path, username: &str) -> Result<()> {
+    let passwd_path = rootfs_dir.join("etc/passwd");
+    let passwd = std::fs::read_to_string(&passwd_path)
+        .with_context(|| format!("read {}", passwd_path.display()))?;
+    let (uid, gid) = passwd
+        .lines()
+        .find_map(|line| {
+            let mut f = line.split(':');
+            let name = f.next()?;
+            if name != username {
+                return None;
+            }
+            let _x = f.next()?; // password placeholder
+            let uid = f.next()?.parse::<u32>().ok()?;
+            let gid = f.next()?.parse::<u32>().ok()?;
+            Some((uid, gid))
+        })
+        .with_context(|| format!("user '{}' not in {}", username, passwd_path.display()))?;
+    // Username looked sane enough to reach here. Reject pathological values anyway
+    // so a malicious config can't inject debugfs commands via a user name with
+    // embedded newlines / quotes / spaces.
+    if !username
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        bail!("refusing to chown: user name '{}' has non-portable chars", username);
+    }
+    let home = rootfs_dir.join(format!("home/{}", username));
+    if !home.exists() {
+        return Ok(());
+    }
+    // Collect target inode paths (image-relative, i.e. "/home/user/.bashrc") by
+    // walking the on-host staging tree. Symlinks are followed only for
+    // descent decisions via symlink_metadata() so we don't chown the target of a
+    // stray symlink, but we do chown the symlink's own inode (lchown semantics).
+    let mut cmds = String::new();
+    let mut stack = vec![home.clone()];
+    while let Some(dir) = stack.pop() {
+        // chown the dir itself
+        let rel = dir.strip_prefix(rootfs_dir).unwrap();
+        let img_path = format!("/{}", rel.to_string_lossy());
+        cmds.push_str(&format!("sif \"{}\" uid {}\n", img_path, uid));
+        cmds.push_str(&format!("sif \"{}\" gid {}\n", img_path, gid));
+        for entry in std::fs::read_dir(&dir)
+            .with_context(|| format!("read_dir {}", dir.display()))?
+        {
+            let entry = entry?;
+            let p = entry.path();
+            let meta = std::fs::symlink_metadata(&p)
+                .with_context(|| format!("lstat {}", p.display()))?;
+            let rel = p.strip_prefix(rootfs_dir).unwrap();
+            let img_path = format!("/{}", rel.to_string_lossy());
+            cmds.push_str(&format!("sif \"{}\" uid {}\n", img_path, uid));
+            cmds.push_str(&format!("sif \"{}\" gid {}\n", img_path, gid));
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                stack.push(p);
+            }
+        }
+    }
+    let img_str = image.to_str().context("Non-UTF8 image path")?;
+    let mut child = std::process::Command::new("debugfs")
+        .args(["-w", img_str, "-f", "/dev/stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .context("spawn debugfs for chown")?;
+    child.stdin.as_mut().unwrap().write_all(cmds.as_bytes())?;
+    let out = child.wait_with_output().context("debugfs chown wait")?;
+    if !out.status.success() {
+        bail!(
+            "debugfs chown failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    Ok(())
+}
+
+/// Walk the whole staging rootfs and issue `sif <path> uid 0` + `sif <path> gid 0`
+/// for every inode, resetting ownership to root:root inside the ext4 image. The
+/// caller must run the /home/<user> override AFTER this so the user's home keeps
+/// the account uid/gid.
+///
+/// Skips symlinks to avoid chasing broken links (debugfs `sif` takes the symlink's
+/// own inode via namei; we just don't recurse into symlinked dirs). Mtab entries
+/// that don't exist on disk (e.g. `/proc`, `/sys`) aren't in the staging tree so
+/// they're naturally skipped.
+fn chown_image_to_root(image: &Path, rootfs_dir: &Path) -> Result<()> {
+    use std::io::BufWriter;
+    let img_str = image.to_str().context("Non-UTF8 image path")?;
+    let mut child = std::process::Command::new("debugfs")
+        .args(["-w", img_str, "-f", "/dev/stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .context("spawn debugfs for root chown")?;
+    {
+        let mut w = BufWriter::new(child.stdin.take().unwrap());
+        // Root dir itself — not enumerated by the walk below.
+        writeln!(w, "sif / uid 0")?;
+        writeln!(w, "sif / gid 0")?;
+        let mut stack = vec![rootfs_dir.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir)
+                .with_context(|| format!("read_dir {}", dir.display()))?
+            {
+                let entry = entry?;
+                let p = entry.path();
+                let meta = std::fs::symlink_metadata(&p)
+                    .with_context(|| format!("lstat {}", p.display()))?;
+                let rel = p.strip_prefix(rootfs_dir).unwrap();
+                let img_path = format!("/{}", rel.to_string_lossy());
+                writeln!(w, "sif \"{}\" uid 0", img_path)?;
+                writeln!(w, "sif \"{}\" gid 0", img_path)?;
+                if meta.is_dir() && !meta.file_type().is_symlink() {
+                    stack.push(p);
+                }
+            }
+        }
+    }
+    let out = child.wait_with_output().context("debugfs root-chown wait")?;
+    if !out.status.success() {
+        bail!(
+            "debugfs chown-to-root failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    Ok(())
 }
 
 /// Use debugfs to write correct modes back into the ext4 image inodes.
