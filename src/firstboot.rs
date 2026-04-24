@@ -92,8 +92,17 @@ pub fn generate_firstboot_script(config: &FirstbootConfig) -> String {
          exec >> $LOG 2>&1\n\
          echo \"=== firstboot run started at $(date -Iseconds) ===\"\n\
          \n\
+         # The `exec >>` above pipes every later echo into $LOG, so on a headless\n\
+         # serial install the operator sees nothing past the ebegin banner from\n\
+         # the OpenRC wrapper when firstboot errors out. Mirror fatal messages to\n\
+         # /dev/console explicitly so the cause shows up on the attached UART\n\
+         # / HDMI console and the rescue cycle isn't \"pull the SD, mount on a PC,\n\
+         # read /var/log/firstboot.log\". /dev/console may be read-only or absent\n\
+         # in some edge cases (detached serial during `reboot`), so swallow the\n\
+         # redirect error with `|| true`.\n\
          fail() {\n\
              echo \"FATAL: $*\"\n\
+             printf 'firstboot FATAL: %s\\n' \"$*\" > /dev/console 2>/dev/null || true\n\
              exit 1\n\
          }\n\
          \n"
@@ -134,6 +143,15 @@ pub fn generate_firstboot_script(config: &FirstbootConfig) -> String {
              ROOT_DISK=$(lsblk -no PKNAME \"$ROOT_DEV\") || fail 'lsblk PKNAME failed'\n\
              ROOT_PART=$(lsblk -no NAME \"$ROOT_DEV\" | head -1) || fail 'lsblk NAME failed'\n\
              [ -n \"$ROOT_DISK\" ] || fail \"cannot derive parent disk from $ROOT_DEV\"\n\
+             # Flush any in-flight writes from localmount + udev coldplug before\n\
+             # touching the partition table. sfdisk rewrites /dev/$ROOT_DISK's\n\
+             # table in place, and if dbus / syslog / udev-trigger are still\n\
+             # writing to the rootfs partition the RRPART ioctl races against\n\
+             # dirty page writeback — the resize can land before the writes,\n\
+             # leaving fs metadata inconsistent and e2fsck flagging orphan\n\
+             # inodes on the next boot.\n\
+             sync\n\
+             command -v udevadm >/dev/null 2>&1 && udevadm settle || true\n\
              if command -v sgdisk >/dev/null 2>&1; then\n\
                sgdisk -e /dev/$ROOT_DISK || echo 'WARN: sgdisk -e failed, continuing'\n\
              else\n\
@@ -144,6 +162,9 @@ pub fn generate_firstboot_script(config: &FirstbootConfig) -> String {
                  sfdisk /dev/$ROOT_DISK --force || fail 'sfdisk rewrite failed'\n\
              partprobe /dev/$ROOT_DISK 2>/dev/null || true\n\
              command -v udevadm >/dev/null 2>&1 && udevadm settle || true\n\
+             # Give the kernel another chance to re-read the table. On SD\n\
+             # cards the BLKRRPART completion can lag the partprobe return.\n\
+             sleep 1\n\
              resize2fs \"$ROOT_DEV\" || fail 'resize2fs failed'\n\
              sync\n\n"
         );
