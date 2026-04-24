@@ -57,7 +57,16 @@ first_part_offset_kib = 16384
 label = "boot"
 type = "esp"
 filesystem = "vfat"
-size_mib = 128
+# 256 MiB, not 128 — RK3588 uncompressed kernel Image is ~40 MiB, Alpine
+# mkinitfs generates a 40–80 MiB initramfs depending on enabled features,
+# and the extlinux/dtbs subdirs add another few MiB. A 128 MiB FAT32 fills
+# up after two kernel upgrades (apk leaves the old vmlinuz-* + initramfs-*
+# in place so users can roll back). Going to 256 MiB leaves headroom for
+# at least four generations of kernel + initramfs before apk starts failing
+# with ENOSPC — the symptom is `update-extlinux` writing a zero-byte file
+# and the next reboot then drops to a U-Boot prompt because the kernel
+# image on disk is truncated.
+size_mib = 256
 mountpoint = "/boot"
 
 [[partitions.parts]]
