@@ -179,7 +179,9 @@ fn build_uboot(
         let (bl31_cmd, tpl_cmd) = rockchip_rkbin_cmds(&soc);
         format!(
             "cd /build/uboot && \
+             mkdir -p scripts/dtc/pylibfdt && :> scripts/dtc/pylibfdt/Makefile && \
              make {defconfig} && \
+             :> scripts/dtc/pylibfdt/Makefile && \
              BL31=$({bl31}) && \
              ROCKCHIP_TPL=$({tpl}) && \
              [ -n \"$BL31\" ] || {{ echo 'BL31 blob not found in rkbin'; exit 1; }} && \
@@ -191,7 +193,7 @@ fn build_uboot(
         )
     } else {
         format!(
-            "cd /build/uboot && make {defconfig} && make -j$(nproc)",
+            "cd /build/uboot && mkdir -p scripts/dtc/pylibfdt && :> scripts/dtc/pylibfdt/Makefile && make {defconfig} && :> scripts/dtc/pylibfdt/Makefile && make -j$(nproc)",
             defconfig = defconfig,
         )
     };
