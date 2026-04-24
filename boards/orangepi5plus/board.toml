@@ -34,7 +34,15 @@ boot_files = []
 loader = "extlinux"
 console = "ttyS2,1500000"
 root_part_label = "rootfs"
-extra_cmdline = "earlycon=uart8250,mmio32,0xfeb50000 console=ttyFIQ0 console=tty1"
+# net.ifnames=0 — eudev-openrc (pulled when the operator requests eudev in
+# config.toml) ships 80-net-name-slot.rules which renames eth0 → enp*s*/enx* at
+# boot. /etc/network/interfaces and board.toml both reference the kernel-default
+# eth0/eth1 names, so a silent rename breaks `rc-service networking start` — the
+# renamed iface has no stanza in /etc/network/interfaces, ifupdown-ng reports
+# "interface eth0 not found" and the board comes up with only loopback. Freezing
+# to kernel names via cmdline is the universal fix regardless of which device
+# manager is active.
+extra_cmdline = "earlycon=uart8250,mmio32,0xfeb50000 console=ttyFIQ0 console=tty1 net.ifnames=0"
 
 [network]
 # Keep this list short so `rc-service networking start` does not block on
