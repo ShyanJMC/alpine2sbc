@@ -1,5 +1,4 @@
-LABEL Alpine Linux ({{BOARD_DISPLAY_NAME}})
-    KERNEL /boot/vmlinuz-{{BOARD_NAME}}
-    INITRD /boot/initramfs-{{BOARD_NAME}}
-    FDT /boot/dtbs/{{BOARD_NAME}}/{{DTB_FILE}}.dtb
-    APPEND root=LABEL={{ROOT_LABEL}} rw rootwait {{CONSOLE}} {{EXTRA_CMDLINE}}
+KERNEL /vmlinuz-{{BOARD_NAME}}
+INITRD /initramfs-{{BOARD_NAME}}
+FDT /dtbs/{{BOARD_NAME}}/{{DTB_FILE}}.dtb
+APPEND root=LABEL={{ROOT_LABEL}} rw rootwait {{CONSOLE}} {{EXTRA_CMDLINE}}

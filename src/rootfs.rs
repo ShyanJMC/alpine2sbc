@@ -137,8 +137,21 @@ fn write_extlinux_conf(
         .set("EXTRA_CMDLINE", extra)
         .render(&tmpl);
 
-    // Wrap with DEFAULT / TIMEOUT header
-    let final_conf = format!("DEFAULT alpine\nTIMEOUT 30\n\nLABEL alpine\n    {}", content.replace('\n', "\n    ").trim_end());
+    // Template is the label body only (KERNEL/INITRD/FDT/APPEND plus an optional MENU line).
+    // We own the `DEFAULT` / `TIMEOUT` / `LABEL` scaffolding here so the rendered file has
+    // exactly one LABEL block — nested LABELs confuse U-Boot's pxe_utils parser, which strips
+    // leading whitespace before keyword matching and would treat an indented `LABEL` inside
+    // our block as a new (empty) label, leaving `DEFAULT alpine` with no kernel to boot.
+    let indented_body = content
+        .lines()
+        .map(|l| if l.is_empty() { String::new() } else { format!("    {}", l) })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let final_conf = format!(
+        "DEFAULT alpine\nTIMEOUT 30\nMENU TITLE Alpine Linux ({})\n\nLABEL alpine\n{}\n",
+        board.display_name(),
+        indented_body.trim_end(),
+    );
 
     let conf_path = extlinux_dir.join("extlinux.conf");
     std::fs::write(&conf_path, final_conf)
@@ -208,9 +221,19 @@ fn configure_system_files(
 fn generate_fstab(board: &GenericBoard) -> String {
     let mut lines = String::from("# <device>   <mountpoint>   <fstype>   <options>   <dump>   <pass>\n");
     for part in board.partitions().parts {
+        // FAT volume labels are stored uppercase (11-char 8.3 convention). Kernel
+        // mount-by-label is case-sensitive, so vfat entries must match what mkfs.vfat
+        // wrote — see the -n handling in src/image.rs::populate_boot_partition().
+        let label = if part.filesystem.eq_ignore_ascii_case("vfat")
+            || part.filesystem.eq_ignore_ascii_case("fat")
+        {
+            part.label.to_ascii_uppercase().chars().take(11).collect::<String>()
+        } else {
+            part.label.clone()
+        };
         lines.push_str(&format!(
             "LABEL={label}   {mp}   {fs}   defaults   0   {pass}\n",
-            label = part.label,
+            label = label,
             mp = part.mountpoint,
             fs = part.filesystem,
             pass = if part.mountpoint == "/" { "1" } else { "2" },
@@ -221,12 +244,12 @@ fn generate_fstab(board: &GenericBoard) -> String {
 
 fn generate_interfaces(config: &Config, board: &GenericBoard) -> String {
     let mut out = String::from("auto lo\niface lo inet loopback\n\n");
-    let default_ifaces = board
+    let (default_ifaces, hotplug_ifaces): (&[String], &[String]) = board
         .toml
         .network
         .as_ref()
-        .map(|n| n.default_interfaces.as_slice())
-        .unwrap_or(&[]);
+        .map(|n| (n.default_interfaces.as_slice(), n.hotplug_interfaces.as_slice()))
+        .unwrap_or((&[], &[]));
 
     if let Some(ref net) = config.network {
         if let Some(ref ifaces) = net.interfaces {
@@ -243,9 +266,15 @@ fn generate_interfaces(config: &Config, board: &GenericBoard) -> String {
             }
         }
     } else {
-        // Default: DHCP on all board interfaces
+        // Default: DHCP on explicit auto-start interfaces…
         for iface in default_ifaces {
             out.push_str(&format!("auto {iface}\niface {iface} inet dhcp\n\n"));
+        }
+        // …plus cable-triggered setup for the rest (no DHCP timeout at boot).
+        for iface in hotplug_ifaces {
+            out.push_str(&format!(
+                "allow-hotplug {iface}\niface {iface} inet dhcp\n\n"
+            ));
         }
     }
     out
@@ -311,6 +340,11 @@ fn configure_via_chroot(
         run_in_chroot(rootfs, &format!("rc-update add '{}' default", svc)).ok();
     }
 
+    // First-boot service: resize rootfs, regenerate SSH host keys + machine-id.
+    // Image partitions are fixed-size; without this the rootfs stays at build size
+    // when flashed to a larger medium and eventually fills up.
+    install_firstboot(rootfs)?;
+
     // Generate initramfs
     info!("Generating initramfs inside rootfs chroot…");
     run_in_chroot(
@@ -329,6 +363,43 @@ fn configure_via_chroot(
         std::fs::remove_file(&qemu_path).ok();
     }
 
+    Ok(())
+}
+
+// ── First-boot wiring ─────────────────────────────────────────────────────────
+
+fn install_firstboot(rootfs: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let cfg = crate::firstboot::FirstbootConfig::default();
+    if !cfg.enabled {
+        return Ok(());
+    }
+
+    let service_path = rootfs.join("etc/init.d/firstboot");
+    if let Some(p) = service_path.parent() {
+        std::fs::create_dir_all(p)?;
+    }
+    std::fs::write(&service_path, crate::firstboot::generate_openrc_service())
+        .with_context(|| format!("write {}", service_path.display()))?;
+    std::fs::set_permissions(&service_path, std::fs::Permissions::from_mode(0o755))?;
+
+    let script_path = rootfs.join("usr/local/sbin/firstboot.sh");
+    if let Some(p) = script_path.parent() {
+        std::fs::create_dir_all(p)?;
+    }
+    std::fs::write(&script_path, crate::firstboot::generate_firstboot_script(&cfg))
+        .with_context(|| format!("write {}", script_path.display()))?;
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))?;
+
+    // Enable in default runlevel via symlink — rc-update needs OpenRC at runtime,
+    // but symlinks match what rc-update would create and work pre-boot.
+    let runlevel_dir = rootfs.join("etc/runlevels/default");
+    std::fs::create_dir_all(&runlevel_dir)?;
+    let link = runlevel_dir.join("firstboot");
+    if !link.exists() {
+        std::os::unix::fs::symlink("/etc/init.d/firstboot", &link)
+            .with_context(|| format!("symlink {}", link.display()))?;
+    }
     Ok(())
 }
 
