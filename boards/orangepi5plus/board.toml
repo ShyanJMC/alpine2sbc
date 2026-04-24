@@ -34,10 +34,14 @@ boot_files = []
 loader = "extlinux"
 console = "ttyS2,1500000"
 root_part_label = "rootfs"
-extra_cmdline = "earlycon=uart8250,mmio32,0xfeb50000 console=ttyFIQ0"
+extra_cmdline = "earlycon=uart8250,mmio32,0xfeb50000 console=ttyFIQ0 console=tty1"
 
 [network]
-default_interfaces = ["eth0", "eth1"]
+# Keep this list short so `rc-service networking start` does not block on
+# DHCP timeouts for unplugged NICs. eth1 is wired in with `allow-hotplug`
+# semantics further down so it still auto-configures when a cable arrives.
+default_interfaces = ["eth0"]
+hotplug_interfaces = ["eth1"]
 
 # ── Partition layout ──────────────────────────────────────────────────────────
 # Offsets in KiB. These are Rockchip RK3588-specific values.
@@ -45,8 +49,9 @@ default_interfaces = ["eth0", "eth1"]
 # uboot_itb_offset_kib * 2 = sector number for u-boot.itb
 [partitions]
 scheme = "gpt"
-uboot_offset_kib = 64
-uboot_itb_offset_kib = 16384
+uboot_offset_kib = 32
+uboot_itb_offset_kib = 8192
+first_part_offset_kib = 16384
 
 [[partitions.parts]]
 label = "boot"

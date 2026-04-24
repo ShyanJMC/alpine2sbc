@@ -53,7 +53,7 @@ pub fn create_image(
 
     // 6. Compress
     info!("Compressing image with xz…");
-    run("xz", &["-9", "-T0", img_str], None).context("xz compression failed")?;
+    run("xz", &["-9", "-T0", "-k", "-f", img_str], None).context("xz compression failed")?;
     let xz_path = PathBuf::from(format!("{}.xz", img_path.display()));
 
     // 7. SHA-256
@@ -74,12 +74,13 @@ fn write_partition_table(img: &Path, parts: &PartitionsConfig, total_mib: u32) -
     let mut script = String::new();
     script.push_str(&format!("label: {}\n", parts.scheme.to_lowercase()));
     if parts.scheme.eq_ignore_ascii_case("gpt") {
-        script.push_str("first-lba: 2048\n");
+        script.push_str(&format!("first-lba: {}\n", parts.first_lba()));
     }
 
     let sector_size: u64 = 512;
     let total_sectors = total_mib as u64 * 1024 * 1024 / sector_size;
-    let mut start_sector: u64 = 2048;
+    let first_lba = parts.first_lba();
+    let mut start_sector: u64 = first_lba;
 
     // How much space goes to the fill partition?
     let fixed_sectors: u64 = parts
@@ -90,7 +91,7 @@ fn write_partition_table(img: &Path, parts: &PartitionsConfig, total_mib: u32) -
         .sum();
     // GPT reserves 33 sectors at the end (32 backup partition entries + 1 backup header)
     let gpt_tail: u64 = if parts.scheme.eq_ignore_ascii_case("gpt") { 33 } else { 0 };
-    let fill_sectors = total_sectors.saturating_sub(start_sector + fixed_sectors + gpt_tail);
+    let fill_sectors = total_sectors.saturating_sub(first_lba + fixed_sectors + gpt_tail);
 
     for part in &parts.parts {
         let size_sectors = if part.size_mib == 0 { fill_sectors } else { part.size_mib * 1024 * 1024 / sector_size };
@@ -153,7 +154,17 @@ fn populate_boot_partition(
     }
     let size_str = size_kib.to_string();
     let boot_img_str = boot_img.to_str().context("Non-UTF8 boot.img path")?;
-    run("mkfs.vfat", &["-n", "BOOT", "-C", boot_img_str, size_str.as_str()], None)
+    // FAT stores the volume label uppercase (11-char 8.3 convention). Use the board's
+    // partition label uppercased so it stays in sync with generate_fstab(), which
+    // uppercases vfat LABEL= entries — a case mismatch makes /boot fail to mount and
+    // silently strands apk kernel upgrades on a stale partition.
+    let fat_label: String = boot_part
+        .label
+        .to_ascii_uppercase()
+        .chars()
+        .take(11)
+        .collect();
+    run("mkfs.vfat", &["-n", &fat_label, "-C", boot_img_str, size_str.as_str()], None)
         .context("mkfs.vfat failed")?;
 
     if boot_src.exists() {
@@ -244,18 +255,22 @@ fn populate_rootfs_partition(
         .find(|p| p.mountpoint == "/")
         .context("No rootfs partition (mountpoint='/') in board.toml")?;
 
-    let boot_mib: u64 = parts
-        .parts
-        .iter()
-        .filter(|p| p.mountpoint != "/")
-        .map(|p| p.size_mib)
-        .sum();
-    let size_mib = if rootfs_part.size_mib == 0 {
-        (total_mib as u64).saturating_sub(boot_mib).saturating_sub(2)
+    let sector_size: u64 = 512;
+    let size_blocks = if rootfs_part.size_mib == 0 {
+        let total_sectors = total_mib as u64 * 1024 * 1024 / sector_size;
+        let fixed_sectors: u64 = parts
+            .parts
+            .iter()
+            .filter(|p| p.mountpoint != "/" && p.size_mib > 0)
+            .map(|p| p.size_mib * 1024 * 1024 / sector_size)
+            .sum();
+        let gpt_tail: u64 = if parts.scheme.eq_ignore_ascii_case("gpt") { 33 } else { 0 };
+        let fill_sectors = total_sectors
+            .saturating_sub(parts.first_lba() + fixed_sectors + gpt_tail);
+        fill_sectors / 2 // sectors → 1KiB blocks (512B sectors × 2 = 1KiB)
     } else {
-        rootfs_part.size_mib
+        rootfs_part.size_mib * 1024
     };
-    let size_blocks = size_mib * 1024; // 1KiB blocks
 
     let rootfs_img = workdir.join("rootfs.img");
     if rootfs_img.exists() {
@@ -271,11 +286,16 @@ fn populate_rootfs_partition(
             // mke2fs -d fails to open them. Temporarily add read/exec, then fix
             // the ext4 inodes back to the correct mode with debugfs.
             let patches = patch_unreadable_files(rootfs_dir)?;
+            // -b 1024 locks block size to 1KiB so `size_blocks_str` (our KiB count) is
+            // interpreted correctly; Alpine's mke2fs.conf defaults to 4096, which would
+            // create a rootfs 4× too large and overflow the partition.
             let result = run(
                 "mke2fs",
                 &[
                     "-t",
                     fs_type,
+                    "-b",
+                    "1024",
                     "-L",
                     "rootfs",
                     "-d",
@@ -399,7 +419,7 @@ fn dd_into_image(src: &Path, img: &Path, offset_sectors: u64) -> Result<()> {
 /// Starting LBA (512B sectors) for the partition at `mountpoint`.
 fn partition_offset_sectors(parts: &PartitionsConfig, mountpoint: &str) -> Result<u64> {
     let sector_size: u64 = 512;
-    let mut current: u64 = 2048;
+    let mut current: u64 = parts.first_lba();
     for part in &parts.parts {
         if part.mountpoint == mountpoint {
             return Ok(current);

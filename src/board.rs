@@ -95,6 +95,9 @@ pub struct BootBoardConfig {
 pub struct NetworkBoardConfig {
     #[serde(default)]
     pub default_interfaces: Vec<String>,
+    /// Interfaces brought up on cable-insertion only — no DHCP timeout blocks boot.
+    #[serde(default)]
+    pub hotplug_interfaces: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -102,7 +105,16 @@ pub struct PartitionsConfig {
     pub scheme: String,
     pub uboot_offset_kib: Option<u64>,
     pub uboot_itb_offset_kib: Option<u64>,
+    /// LBA where the first partition starts; must be after all bootloader blobs.
+    pub first_part_offset_kib: Option<u64>,
     pub parts: Vec<PartitionEntry>,
+}
+
+impl PartitionsConfig {
+    /// First partition start in 512-byte sectors.
+    pub fn first_lba(&self) -> u64 {
+        self.first_part_offset_kib.unwrap_or(1024) * 2
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -188,8 +200,9 @@ impl GenericBoard {
     pub fn partitions(&self) -> PartitionsConfig {
         self.toml.partitions.clone().unwrap_or_else(|| PartitionsConfig {
             scheme: "gpt".into(),
-            uboot_offset_kib: Some(64),
-            uboot_itb_offset_kib: Some(16384),
+            uboot_offset_kib: Some(32),
+            uboot_itb_offset_kib: Some(8192),
+            first_part_offset_kib: Some(16384),
             parts: vec![
                 PartitionEntry {
                     label: "boot".into(),
@@ -243,8 +256,8 @@ impl GenericBoard {
     pub fn write_bootloader(&self, image_path: &Path, uboot_blobs: &[PathBuf]) -> Result<()> {
         use crate::cmd::run;
         let parts = self.partitions();
-        let offset = parts.uboot_offset_kib.unwrap_or(64);
-        let itb_offset = parts.uboot_itb_offset_kib.unwrap_or(16384);
+        let offset = parts.uboot_offset_kib.unwrap_or(32);
+        let itb_offset = parts.uboot_itb_offset_kib.unwrap_or(8192);
 
         match uboot_blobs {
             [] => bail!("write_bootloader: no U-Boot blobs provided"),
