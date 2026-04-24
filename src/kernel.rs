@@ -114,7 +114,7 @@ fn build_kernel(
     if fresh {
         // 1. Set up chroot with build tools (no abuild needed — we call make directly)
         let makedepends = &[
-            "bc", "bison", "elfutils-dev", "findutils", "flex", "gcc", "gmp-dev",
+            "bash", "bc", "bison", "elfutils-dev", "findutils", "flex", "gcc", "gmp-dev",
             "installkernel", "linux-headers", "make", "mpc1-dev", "mpfr-dev",
             "musl-dev", "openssl-dev", "pahole", "perl", "python3", "sed", "xz", "zstd",
         ];
@@ -174,15 +174,55 @@ fn build_kernel(
         }
         run_in_chroot(&chroot_dir, "cd /build/kernel-src && make ARCH=arm64 olddefconfig")
             .context("olddefconfig failed")?;
+        // Purge stale .ko files so modpost doesn't process modules disabled by this fragment run.
+        // Modules disabled via CONFIG_X=n won't be re-linked, so they'll be absent from modpost input.
+        run_in_chroot(&chroot_dir, "find /build/kernel-src -name '*.ko' -delete 2>/dev/null || true")
+            .context("Failed to purge stale .ko files")?;
+        // olddefconfig may re-enable =n options via Kconfig `select` chains.
+        // Re-apply =n entries directly with scripts/config, which edits .config without
+        // going through Kconfig enforcement. Then clear auto.conf so `make` regenerates
+        // it from our updated .config on the next build invocation.
+        // scripts/config uses #!/usr/bin/env bash — ensure bash is present even on resumed builds.
+        apk_add(&chroot_dir, &["bash"])?;
+        for frag in &fragments {
+            if let Some(src) = board.resolve_fragment(frag) {
+                let content = std::fs::read_to_string(&src)
+                    .with_context(|| format!("Cannot read fragment for force-disable pass: {}", frag))?;
+                let disable_args: Vec<String> = content
+                    .lines()
+                    .filter(|l| !l.starts_with('#') && l.ends_with("=n"))
+                    .map(|l| l[..l.len() - 2].to_string())
+                    .collect();
+                if !disable_args.is_empty() {
+                    let cmd = disable_args
+                        .iter()
+                        .map(|cfg| format!("scripts/config --disable {}", cfg))
+                        .collect::<Vec<_>>()
+                        .join(" && ");
+                    info!("Force-disabling {} config(s) from {}", disable_args.len(), frag);
+                    run_in_chroot(&chroot_dir, &format!("cd /build/kernel-src && {}", cmd))
+                        .with_context(|| format!("scripts/config force-disable failed for {}", frag))?;
+                }
+            }
+        }
+        // Clear kconfig cache so `make` picks up the scripts/config edits above.
+        run_in_chroot(
+            &chroot_dir,
+            "rm -f /build/kernel-src/include/config/auto.conf \
+                    /build/kernel-src/include/config/tristate.conf \
+                    /build/kernel-src/include/generated/autoconf.h",
+        )
+        .context("Failed to clear kconfig cache")?;
     }
 
     // Skip build if artifacts already exist (resume after successful prior run)
     let image_path = kern_src_dir.join("arch/arm64/boot/Image");
     if !fresh && image_path.exists() && modules_tar.exists() {
         info!("Kernel already built — skipping build step (use -d to force rebuild)");
+        let version = detect_kernel_version(&modules_dir.join("lib/modules"))
+            .context("Kernel artifacts exist but modules dir is empty — cannot resume without a version; rebuild with -d")?;
         return Ok(KernelArtifacts {
-            version: detect_kernel_version(&modules_dir.join("lib/modules"))
-                .unwrap_or_else(|| "unknown".into()),
+            version,
             vmlinuz: image_path,
             dtb_dir: kern_src_dir.join("arch/arm64/boot/dts/rockchip"),
             modules_tar: Some(modules_tar),
@@ -213,8 +253,16 @@ fn build_kernel(
     )
     .context("Failed to create modules tarball")?;
 
+    // Detect version from the modules_install output — the only place
+    // the real `make kernelrelease` landed on disk. mkinitfs needs the
+    // exact string; a stale hardcoded value produces an empty initramfs
+    // that panics at "unable to mount root fs".
+    let version = detect_kernel_version(&modules_dir.join("lib/modules"))
+        .context("Cannot detect kernel version from modules_install output")?;
+    info!("Detected kernel version: {}", version);
+
     Ok(KernelArtifacts {
-        version: "6.1.75".into(), // TODO: detect from source
+        version,
         vmlinuz: kern_src_dir.join("arch/arm64/boot/Image"),
         dtb_dir: kern_src_dir.join("arch/arm64/boot/dts/rockchip"),
         modules_tar: Some(modules_tar),
