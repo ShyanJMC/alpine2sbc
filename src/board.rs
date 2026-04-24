@@ -112,8 +112,15 @@ pub struct PartitionsConfig {
 
 impl PartitionsConfig {
     /// First partition start in 512-byte sectors.
+    ///
+    /// Default 16384 KiB (= 16 MiB). Must match the `first_part_offset_kib` default
+    /// in `write_bootloader()` — otherwise a board.toml that declares `[partitions]`
+    /// but omits the field gets an sfdisk layout starting at 1 MiB (old default)
+    /// while bootloader writes u-boot.itb at 8192 KiB. The first partition then
+    /// overlaps the u-boot.itb blob → either dd silently trashes the partition's
+    /// superblock, or the partition write clobbers u-boot.itb → board doesn't boot.
     pub fn first_lba(&self) -> u64 {
-        self.first_part_offset_kib.unwrap_or(1024) * 2
+        self.first_part_offset_kib.unwrap_or(16384) * 2
     }
 }
 
@@ -258,11 +265,30 @@ impl GenericBoard {
         let parts = self.partitions();
         let offset = parts.uboot_offset_kib.unwrap_or(32);
         let itb_offset = parts.uboot_itb_offset_kib.unwrap_or(8192);
+        let first_part = parts.first_part_offset_kib.unwrap_or(16384);
+
+        // Guard rails: refuse to silently corrupt the image. idbloader must fit before
+        // the u-boot.itb offset, and u-boot.itb must fit before the first partition.
+        let idbloader_budget_kib = itb_offset.saturating_sub(offset);
+        let itb_budget_kib = first_part.saturating_sub(itb_offset);
+
+        let blob_size_kib = |p: &Path| -> Result<u64> {
+            let meta = std::fs::metadata(p)
+                .with_context(|| format!("stat U-Boot blob: {}", p.display()))?;
+            Ok(meta.len().div_ceil(1024))
+        };
 
         match uboot_blobs {
             [] => bail!("write_bootloader: no U-Boot blobs provided"),
             [single] => {
-                // Single blob: idbloader-style or SPI image
+                let size_kib = blob_size_kib(single)?;
+                if size_kib > idbloader_budget_kib {
+                    bail!(
+                        "U-Boot blob '{}' is {} KiB but the window at offset {} KiB is only {} KiB (next blob/partition at {} KiB). \
+                         Increase board.partitions.uboot_itb_offset_kib or shrink the blob.",
+                        single.display(), size_kib, offset, idbloader_budget_kib, itb_offset
+                    );
+                }
                 run(
                     "dd",
                     &[
@@ -275,7 +301,22 @@ impl GenericBoard {
                 )?;
             }
             [idbloader, itb, ..] => {
-                // Two-stage Rockchip: idbloader + u-boot.itb
+                let idb_size_kib = blob_size_kib(idbloader)?;
+                if idb_size_kib > idbloader_budget_kib {
+                    bail!(
+                        "idbloader '{}' is {} KiB but the window at offset {} KiB is only {} KiB (u-boot.itb at {} KiB). \
+                         Increase board.partitions.uboot_itb_offset_kib or rebuild with a smaller idbloader.",
+                        idbloader.display(), idb_size_kib, offset, idbloader_budget_kib, itb_offset
+                    );
+                }
+                let itb_size_kib = blob_size_kib(itb)?;
+                if itb_size_kib > itb_budget_kib {
+                    bail!(
+                        "u-boot.itb '{}' is {} KiB but the window at offset {} KiB is only {} KiB (first partition at {} KiB). \
+                         Increase board.partitions.first_part_offset_kib or rebuild U-Boot with fewer features.",
+                        itb.display(), itb_size_kib, itb_offset, itb_budget_kib, first_part
+                    );
+                }
                 run(
                     "dd",
                     &[
