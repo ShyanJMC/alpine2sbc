@@ -222,16 +222,16 @@ fn configure_system_files(
     let fstab = generate_fstab(board);
     write_file(rootfs, "etc/fstab", &fstab)?;
 
-    // Lock root account. Alpine minirootfs ships /etc/shadow with an EMPTY password
-    // field for root (`root::19365:...`). Several login paths — busybox login on a
-    // serial console, some PAM stacks with nullok enabled — treat an empty password
-    // as "no password required": hit Enter at the prompt and you're in as UID 0.
-    // Our securetty handling above explicitly adds the board's serial device to the
-    // allowlist so the admin user can login; that same change also makes the empty-
-    // password root login exploitable. We overwrite the field with "!" so all
-    // password-based root logins are rejected — operator logs in as the admin user
-    // and escalates via doas/sudo (configured above with wheel membership).
-    lock_root_account(rootfs)?;
+    // Root account is locked later — after apk add runs inside configure_via_chroot.
+    // Rationale: Alpine's `alpine-baselayout-data` ships /etc/shadow and is NOT
+    // marked as config-protected, so if `apk add` upgrades baselayout (almost
+    // always the case on edge — the minirootfs tarball lags the current edge
+    // repo by days or weeks) it REPLACES /etc/shadow wholesale, reverting the
+    // root line to its empty-password default. Locking here pre-chroot would
+    // therefore be silently undone by apk, leaving root passwordless on the
+    // serial console (which ensure_securetty now explicitly allows for the
+    // admin user). Same class of silent stomp applies to /etc/inittab and
+    // /etc/securetty — their fixups are also re-applied post-apk-add.
 
     // /etc/resolv.conf
     let ns = config
@@ -581,7 +581,19 @@ fn configure_via_chroot(
     const BASELINE: &[&str] = &[
         "alpine-base",
         "openrc",
+        // Both OpenRC-integration packages for busybox. `busybox-initscripts` still
+        // exists on edge but is legacy SysV-style; `busybox-openrc` ships the
+        // OpenRC-native init scripts for the busybox daemons we rely on —
+        // specifically /etc/init.d/syslog (so `rc-update add syslog boot` above
+        // isn't a silent no-op), /etc/init.d/crond, /etc/init.d/klogd. Installing
+        // both is harmless (apk resolves the overlap via `replaces=`); installing
+        // only the legacy one leaves `rc-update add syslog` pointing at nothing
+        // and the board boots with no syslog, which breaks any downstream debug
+        // story that relies on /var/log/messages. Listing both also insulates us
+        // from an edge rename — whichever survives the next Alpine packaging
+        // reshuffle still provides the init scripts.
         "busybox-initscripts",
+        "busybox-openrc",
         "mkinitfs",
         "util-linux",
         "sfdisk",
@@ -646,10 +658,35 @@ fn configure_via_chroot(
         run_in_chroot(rootfs, "apk add --no-cache sudo").ok();
     }
 
+    // Re-apply the system files that `apk add` above may have stomped.
+    //
+    // /etc/inittab, /etc/securetty and /etc/shadow are all shipped by
+    // alpine-baselayout / alpine-baselayout-data. Neither package marks them
+    // as config-protected, so when apk resolves a newer baselayout version
+    // (routine on edge — the minirootfs tarball lags the live repo) it replaces
+    // the files wholesale with upstream defaults. Customisations written during
+    // `configure_system_files` before the chroot phase are then gone:
+    //   - securetty drops our extra serial ttys → `login` rejects the admin
+    //     user on ttyS2/ttyFIQ0 with "Login incorrect", board looks dead on UART.
+    //   - inittab loses the serial getty line → no prompt spawns at all.
+    // Re-running both is idempotent (both helpers no-op if the entry already
+    // exists) so the cost is negligible.
+    let extra = board.toml.boot.extra_cmdline.as_deref().unwrap_or("");
+    ensure_serial_getty(rootfs, &board.toml.boot.console)?;
+    ensure_securetty(rootfs, &board.toml.boot.console, extra)?;
+
     // Create user, set password, add to groups — done on host to avoid bwrap single-UID
     // mapping: adduser chowns /home to the new UID which isn't mapped → EPERM inside bwrap.
     let user = config.effective_user().context("No user configured in [[users]] or [user]")?;
     create_user_direct(rootfs, user).context("Failed to create user")?;
+
+    // Lock root AFTER apk add + create_user_direct. apk add can replace
+    // /etc/shadow when alpine-baselayout-data bumps; create_user_direct then
+    // appends the admin entry. Locking here rewrites only the `root:` line,
+    // leaving the admin entry intact, and the lock is not subsequently undone
+    // by any later step. Without this ordering, the minirootfs empty-password
+    // default for root re-appears on the serial console.
+    lock_root_account(rootfs)?;
 
     // Privilege escalation config
     if use_doas {
