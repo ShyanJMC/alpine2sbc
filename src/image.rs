@@ -179,16 +179,13 @@ fn populate_boot_partition(
     }
     let size_str = size_kib.to_string();
     let boot_img_str = boot_img.to_str().context("Non-UTF8 boot.img path")?;
-    // FAT stores the volume label uppercase (11-char 8.3 convention). Use the board's
+    // FAT stores the volume label uppercase (11-byte 8.3 convention). Use the board's
     // partition label uppercased so it stays in sync with generate_fstab(), which
     // uppercases vfat LABEL= entries — a case mismatch makes /boot fail to mount and
-    // silently strands apk kernel upgrades on a stale partition.
-    let fat_label: String = boot_part
-        .label
-        .to_ascii_uppercase()
-        .chars()
-        .take(11)
-        .collect();
+    // silently strands apk kernel upgrades on a stale partition. Byte-safe truncation
+    // (not chars().take) so a multi-byte UTF-8 label isn't split mid-codepoint and
+    // desynced from the on-disk label.
+    let fat_label: String = crate::rootfs::truncate_fat_label(&boot_part.label);
     // Force FAT32 with a 1 KiB cluster. Default auto-detection picks FAT16 for
     // partitions under ~260 MiB, and older U-Boot FAT drivers handle FAT32 more
     // reliably than FAT16 (especially wrt. long filenames / extlinux subdirs).
@@ -334,8 +331,9 @@ fn populate_rootfs_partition(
             // labels, which then desyncs from /etc/fstab (see truncate_ext_label in
             // src/rootfs.rs) and `root=LABEL=<full>` in extlinux.conf. Truncate here
             // so the label on disk, in fstab, and on the kernel command line are
-            // byte-for-byte equal.
-            let trunc_label: String = rootfs_label.chars().take(16).collect();
+            // byte-for-byte equal. Byte-safe (not chars().take) so multi-byte UTF-8
+            // doesn't land on a half-codepoint and silently desync.
+            let trunc_label: String = crate::rootfs::truncate_ext_label(rootfs_label);
             let result = run(
                 "mke2fs",
                 &[

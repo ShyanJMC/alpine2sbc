@@ -126,13 +126,20 @@ fn write_extlinux_conf(
     let dts = board.dts().unwrap_or(board.name());
     let console = &board.toml.boot.console;
     let extra = board.toml.boot.extra_cmdline.as_deref().unwrap_or("");
-    let root_label = &board.toml.boot.root_part_label;
+    // Truncate to mke2fs's silent 16-byte ext4 label cap so the kernel's
+    // `root=LABEL=…` token matches the on-disk volume label byte-for-byte.
+    // Without this, a long `root_part_label` in board.toml becomes a 16-char
+    // ext4 label on disk (see truncate_ext_label below + mke2fs -L handling
+    // in src/image.rs), while extlinux.conf keeps the full string — result
+    // is the kernel panicking at "VFS: unable to mount root fs" because
+    // nlplug-findfs can't resolve the cmdline label to any block device.
+    let root_label = truncate_ext_label(&board.toml.boot.root_part_label);
 
     let content = TemplateVars::new()
         .set("BOARD_DISPLAY_NAME", board.display_name())
         .set("BOARD_NAME", board.name())
         .set("DTB_FILE", dts)
-        .set("ROOT_LABEL", root_label)
+        .set("ROOT_LABEL", &root_label)
         .set("ROOTFS_TYPE", config.image.rootfs_type.as_str())
         // CONSOLE goes LAST in APPEND: Linux assigns /dev/console from the last `console=`
         // token. For headless SBC builds the board's serial line must be the default, or
@@ -251,7 +258,10 @@ fn configure_system_files(
 
     // /etc/inittab — ensure a serial getty matches the board's console=
     // Alpine's default inittab only spawns getty on tty1..tty6. Without a matching
-    // serial line, headless SBC deployments have no login prompt after boot.
+    // serial line, headless SBC deployments have no login prompt after boot. We
+    // also feed `extra_cmdline` so any additional `console=<dev>` tokens (e.g.
+    // `console=ttyFIQ0` on RK3588 when the FIQ debugger owns the UART and
+    // /dev/ttyS2 isn't exposed) get their own getty entry.
     //
     // Note on the init system: we boot with `init=/sbin/openrc-init` on the kernel
     // command line (see templates/extlinux.conf.in), so OpenRC is PID 1. It handles
@@ -260,7 +270,8 @@ fn configure_system_files(
     // alpine-baselayout are ignored by openrc-init (it drives those runlevels
     // itself), which is harmless but means the file stays shared with the busybox
     // init fallback in case an operator removes the `init=` cmdline.
-    ensure_serial_getty(rootfs, &board.toml.boot.console)?;
+    let extra_for_getty = board.toml.boot.extra_cmdline.as_deref().unwrap_or("");
+    ensure_serial_getty(rootfs, &board.toml.boot.console, extra_for_getty)?;
 
     // /etc/securetty — serial login for root. Alpine's default list covers ttyS0..ttyS3
     // and tty1..tty8; boards using other consoles (ttyFIQ0 on Rockchip, ttyAMA* on AllWinner,
@@ -273,44 +284,143 @@ fn configure_system_files(
     Ok(())
 }
 
-/// Append a `<tty>::respawn:/sbin/getty -L <baud> <tty> vt100` line to /etc/inittab
-/// if one doesn't already exist for the console device parsed from board.toml
-/// (format: `ttyS2,1500000` — device,baud).
+/// Re-generate the system files that `apk add` / package post-install hooks
+/// may have stomped. Mirrors the body of `configure_system_files` but limited
+/// to the files known to be at risk — cheaper than re-running the whole
+/// function and keeps the re-apply set explicit so future additions are
+/// visible. Called from `configure_via_chroot` after the main `apk add`
+/// batch and after the user-creation step so the admin's shadow entry is
+/// already present.
+fn reapply_baselayout_files(
+    rootfs: &Path,
+    config: &Config,
+    board: &GenericBoard,
+    alpine_version: &str,
+) -> Result<()> {
+    // /etc/hostname
+    write_file(rootfs, "etc/hostname", &format!("{}\n", config.image.hostname))?;
+
+    // /etc/hosts
+    write_file(
+        rootfs,
+        "etc/hosts",
+        &format!(
+            "127.0.0.1   localhost.localdomain localhost\n\
+             ::1         localhost.localdomain localhost\n\
+             127.0.1.1   {hn}.localdomain {hn}\n",
+            hn = config.image.hostname
+        ),
+    )?;
+
+    // /etc/fstab
+    write_file(rootfs, "etc/fstab", &generate_fstab(board))?;
+
+    // /etc/network/interfaces
+    write_file(rootfs, "etc/network/interfaces", &generate_interfaces(config, board))?;
+
+    // /etc/apk/repositories — re-pin the Alpine branch we built against so
+    // an apk run on the booted target doesn't drift to a different release.
+    let extra_repos = config.packages.repository_urls();
+    write_apk_repositories(rootfs, alpine_version, &extra_repos)?;
+
+    // /etc/resolv.conf — only if operator configured static nameservers. On
+    // DHCP deployments dhcpcd rewrites this file on every boot, so leaving a
+    // stomped-empty file is fine (dhcpcd will repopulate). On static-ip
+    // configs the file has to survive.
+    let ns = config
+        .network
+        .as_ref()
+        .and_then(|n| n.dns.as_ref())
+        .map(|d| d.nameservers.as_slice())
+        .unwrap_or(&[]);
+    if !ns.is_empty() {
+        let resolv: String = ns.iter().map(|s| format!("nameserver {}\n", s)).collect();
+        write_file(rootfs, "etc/resolv.conf", &resolv)?;
+    }
+    Ok(())
+}
+
+/// Parse a `console=` value like `ttyS2,1500000n8` into `(tty, baud)`. Accepts
+/// bare `ttyFIQ0` too (no baud → defaults to 115200).
+fn parse_console_token(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.split_once(',') {
+        Some((t, b)) => {
+            let baud = b.split(|c: char| !c.is_ascii_digit()).next().unwrap_or("");
+            let baud = if baud.is_empty() { "115200" } else { baud };
+            Some((t.trim().to_string(), baud.to_string()))
+        }
+        None => Some((trimmed.to_string(), "115200".to_string())),
+    }
+}
+
+/// Append `<tty>::respawn:/sbin/getty -L <baud> <tty> vt100` lines to /etc/inittab
+/// for every console device parsed from board.toml's `boot.console` plus each
+/// `console=<dev>` token in `extra_cmdline`. Covers the RK3588 case where the
+/// FIQ debugger (CONFIG_ROCKCHIP_FIQ_DEBUGGER=y) steals the UART so `/dev/ttyS2`
+/// doesn't exist at all — only `/dev/ttyFIQ0` is usable, and without a getty
+/// on it there's no login prompt on the serial line even though the kernel
+/// reached userspace. tty1..tty6 are skipped (baselayout's default inittab
+/// already covers them); adding a duplicate causes `getty: /dev/tty1: in use`
+/// respawn storms.
 ///
-/// Busybox getty positional args are `BAUD TTY [TERM]` (not `TTY BAUD`). The previous
-/// form `-L 0 <tty> <baud> vt100` set baud=0 (keep existing — unreliable on serial
-/// ports that boot at the wrong rate) and used the numeric baud string as TERM, which
-/// breaks ncurses/stty on the login session. Alpine's commented-out reference in the
-/// baselayout inittab is `getty -L 115200 ttyS0 vt100` — that's the shape we emit.
-fn ensure_serial_getty(rootfs: &Path, console: &str) -> Result<()> {
-    let (tty, baud) = match console.split_once(',') {
-        Some((t, b)) => (t.trim(), b.split(|c: char| !c.is_ascii_digit()).next().unwrap_or("115200")),
-        None => (console.trim(), "115200"),
-    };
-    if tty.is_empty() || tty.starts_with("tty") && tty.len() > 3 && tty.as_bytes()[3].is_ascii_digit() {
-        // tty1..tty6 already covered by default inittab; nothing to add.
-        return Ok(());
+/// Busybox getty positional args are `BAUD TTY [TERM]` (not `TTY BAUD`). Alpine's
+/// commented-out reference in the baselayout inittab is
+/// `getty -L 115200 ttyS0 vt100` — that's the shape we emit.
+fn ensure_serial_getty(rootfs: &Path, console: &str, extra_cmdline: &str) -> Result<()> {
+    let mut candidates: Vec<(String, String)> = Vec::new();
+    if let Some(c) = parse_console_token(console) {
+        candidates.push(c);
     }
+    for tok in extra_cmdline.split_whitespace() {
+        if let Some(rest) = tok.strip_prefix("console=") {
+            if let Some(c) = parse_console_token(rest) {
+                candidates.push(c);
+            }
+        }
+    }
+
     let inittab_path = rootfs.join("etc/inittab");
-    let existing = std::fs::read_to_string(&inittab_path).unwrap_or_default();
-    let marker = format!("{}::", tty);
-    if existing.lines().any(|l| l.trim_start().starts_with(&marker)) {
-        return Ok(());
+    let mut existing = std::fs::read_to_string(&inittab_path).unwrap_or_default();
+    let mut changed = false;
+
+    for (tty, baud) in candidates {
+        // Skip ttyN (numeric suffix like tty1..tty6) — baselayout inittab already
+        // spawns getty there. Skip empties and the loopback tty0 wildcard.
+        if tty.is_empty() || tty == "tty0" {
+            continue;
+        }
+        if tty.starts_with("tty") && tty.len() > 3 && tty.as_bytes()[3].is_ascii_digit() {
+            continue;
+        }
+        let marker = format!("{}::", tty);
+        if existing.lines().any(|l| l.trim_start().starts_with(&marker)) {
+            continue;
+        }
+        let line = format!(
+            "\n# Serial console getty for {tty} (added by alpine2sbc)\n\
+             {tty}::respawn:/sbin/getty -L {baud} {tty} vt100\n",
+            tty = tty,
+            baud = baud,
+        );
+        if existing.is_empty() {
+            existing.push_str(&line);
+        } else if existing.ends_with('\n') {
+            existing.push_str(&line);
+        } else {
+            existing.push('\n');
+            existing.push_str(&line);
+        }
+        changed = true;
     }
-    let line = format!(
-        "\n# Serial console getty (added by alpine2sbc)\n{tty}::respawn:/sbin/getty -L {baud} {tty} vt100\n",
-        tty = tty,
-        baud = baud,
-    );
-    let new_content = if existing.is_empty() {
-        line
-    } else if existing.ends_with('\n') {
-        format!("{}{}", existing, line)
-    } else {
-        format!("{}\n{}", existing, line)
-    };
-    std::fs::write(&inittab_path, new_content)
-        .with_context(|| format!("write {}", inittab_path.display()))?;
+
+    if changed {
+        std::fs::write(&inittab_path, existing)
+            .with_context(|| format!("write {}", inittab_path.display()))?;
+    }
     Ok(())
 }
 
@@ -393,13 +503,36 @@ fn lock_root_account(rootfs: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Ext4 volume label is capped at 16 bytes. `mke2fs -L <label>` silently truncates
-/// anything longer — so a 20-char `root_part_label` becomes a 16-char label on disk,
-/// and fstab's `LABEL=<full 20 chars>` lookup then misses. Truncate to match on both
-/// sides (mke2fs invocation + fstab emit) so the two stay in sync regardless of what
-/// operator put in board.toml.
-fn truncate_ext_label(raw: &str) -> String {
-    raw.chars().take(16).collect()
+/// Ext4 volume label is capped at 16 BYTES, not chars. `mke2fs -L <label>` silently
+/// truncates longer input — so a multi-byte UTF-8 label can end up truncated mid-
+/// codepoint on disk if we just `chars().take(16)` (which counts codepoints). The
+/// mismatch between fstab's `LABEL=…` lookup (compared byte-wise by blkid) and the
+/// actual on-disk label then makes `/` mount fail silently. Walk back from byte 16
+/// to the nearest char boundary so the result is both ≤16 bytes and valid UTF-8.
+pub(crate) fn truncate_ext_label(raw: &str) -> String {
+    if raw.len() <= 16 {
+        return raw.to_string();
+    }
+    let mut end = 16;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    raw[..end].to_string()
+}
+
+/// FAT32 volume label is capped at 11 BYTES in its 8.3 legacy form; the kernel's
+/// mount-by-label lookup is exact-match against those bytes. Same codepoint-
+/// boundary concern as ext4 above.
+pub(crate) fn truncate_fat_label(raw: &str) -> String {
+    let upper = raw.to_ascii_uppercase();
+    if upper.len() <= 11 {
+        return upper;
+    }
+    let mut end = 11;
+    while end > 0 && !upper.is_char_boundary(end) {
+        end -= 1;
+    }
+    upper[..end].to_string()
 }
 
 fn generate_fstab(board: &GenericBoard) -> String {
@@ -433,7 +566,7 @@ fn generate_fstab(board: &GenericBoard) -> String {
         let label = if part.filesystem.eq_ignore_ascii_case("vfat")
             || part.filesystem.eq_ignore_ascii_case("fat")
         {
-            part.label.to_ascii_uppercase().chars().take(11).collect::<String>()
+            truncate_fat_label(&part.label)
         } else if part.mountpoint == "/" {
             truncate_ext_label(root_part_label)
         } else {
@@ -660,20 +793,36 @@ fn configure_via_chroot(
 
     // Re-apply the system files that `apk add` above may have stomped.
     //
-    // /etc/inittab, /etc/securetty and /etc/shadow are all shipped by
-    // alpine-baselayout / alpine-baselayout-data. Neither package marks them
-    // as config-protected, so when apk resolves a newer baselayout version
-    // (routine on edge — the minirootfs tarball lags the live repo) it replaces
-    // the files wholesale with upstream defaults. Customisations written during
-    // `configure_system_files` before the chroot phase are then gone:
-    //   - securetty drops our extra serial ttys → `login` rejects the admin
-    //     user on ttyS2/ttyFIQ0 with "Login incorrect", board looks dead on UART.
-    //   - inittab loses the serial getty line → no prompt spawns at all.
-    // Re-running both is idempotent (both helpers no-op if the entry already
-    // exists) so the cost is negligible.
+    // /etc/inittab, /etc/securetty, /etc/shadow, /etc/fstab, /etc/hosts,
+    // /etc/hostname, /etc/network/interfaces and /etc/apk/repositories are all
+    // owned (or clobberable) by alpine-baselayout / alpine-baselayout-data /
+    // ifupdown-ng / apk-tools. apk's config-protection is per-package and not
+    // uniformly applied across these files — we've already seen inittab and
+    // securetty get stomped wholesale when baselayout bumps (commit b3283b3).
+    // Treat every file the build writes before `apk add` as at risk and
+    // re-generate after the install phase. Failure modes if skipped:
+    //   - fstab reset → /boot no longer mounts by label, `apk upgrade` for the
+    //     kernel lands in a bind-mount dir instead of the vfat partition,
+    //     next reboot drops into U-Boot with no kernel image on /boot.
+    //   - /etc/hosts reset → 127.0.1.1 FQDN line gone, any service that
+    //     resolves its own hostname (rsyslog forwarding, postfix HELO,
+    //     chronyd peer lookup) fails or degrades.
+    //   - /etc/hostname reset to "localhost" → DHCP client-id for every unit
+    //     on a LAN collapses to the same value, leases collide.
+    //   - /etc/network/interfaces reset → ifupdown-ng package postinstall
+    //     writes a stub with `auto lo` only, `rc-service networking start`
+    //     brings up only loopback, sshd's `need net` is satisfied but the
+    //     board is unreachable over ethernet.
+    //   - /etc/apk/repositories reset → points at whatever Alpine version
+    //     the minirootfs was, not the requested edge/v3.xx. Subsequent apk
+    //     runs on the booted target pull from the wrong branch.
+    //   - /etc/resolv.conf reset → empty file, DNS lookups return SERVFAIL
+    //     until dhcpcd rewrites it (OK on DHCP, broken on static-ip config).
+    // All generators are idempotent / overwrite-on-write so re-running is safe.
     let extra = board.toml.boot.extra_cmdline.as_deref().unwrap_or("");
-    ensure_serial_getty(rootfs, &board.toml.boot.console)?;
+    ensure_serial_getty(rootfs, &board.toml.boot.console, extra)?;
     ensure_securetty(rootfs, &board.toml.boot.console, extra)?;
+    reapply_baselayout_files(rootfs, config, board, alpine_version)?;
 
     // Create user, set password, add to groups — done on host to avoid bwrap single-UID
     // mapping: adduser chowns /home to the new UID which isn't mapped → EPERM inside bwrap.
@@ -781,6 +930,37 @@ fn configure_via_chroot(
     }
     for svc in BASELINE_DEFAULT {
         run_in_chroot(rootfs, &format!("rc-update add '{}' default", svc)).ok();
+    }
+
+    // Auto-enable NTP if the operator installed a time-sync daemon. Without
+    // a running NTP client the board's clock drifts freely from the last RTC
+    // read — SBC RTCs (HYM8563 on this board) are cheap ±30 s/month parts,
+    // so after a week offline the clock can skew by several minutes. Two
+    // concrete boot-time failures then cascade:
+    //   1. apk HTTPS certificate verification fails with "not yet valid" or
+    //      "expired" when the system clock lies outside the cert's validity
+    //      window. `apk update` errors out, any postboot provisioning that
+    //      tries to fetch packages breaks.
+    //   2. e2fsck flags the rootfs "last mount time is in the future" on
+    //      boots where the RTC reset to epoch 0 (1970). Depending on
+    //      errors=remount-ro semantics, mount proceeds but every subsequent
+    //      fsck nags; on a panic-reboot loop this can cascade into a
+    //      maintenance-shell drop on a headless board.
+    // Pick the first installed time daemon from a shortlist, in the Alpine
+    // ecosystem order of preference: chrony (most common, handles RTC
+    // sync via rtcsync cleanly) → ntpd (busybox's simpleton implementation,
+    // shipped by openntpd) → openntpd. `rc-update add X default` is
+    // idempotent and no-ops silently if the init script is missing, so it's
+    // safe to try several without guarding on package presence — the only
+    // side-effect of a miss is an extra noop rc-update invocation.
+    for time_svc in &["chronyd", "ntpd", "openntpd"] {
+        if all.iter().any(|p| p == "chrony" && *time_svc == "chronyd")
+            || all.iter().any(|p| p == "busybox-openntpd" && *time_svc == "ntpd")
+            || all.iter().any(|p| p == "openntpd" && *time_svc == "openntpd")
+        {
+            run_in_chroot(rootfs, &format!("rc-update add '{}' default", time_svc)).ok();
+            break;
+        }
     }
 
     // User-configured services
