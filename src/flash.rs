@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 use anyhow::{bail, Context, Result};
 use log::info;
 use std::path::{Path, PathBuf};
@@ -248,9 +249,13 @@ pub fn verify_flash(input: &FlashInput) -> Result<()> {
     // U-Boot magic at expected offset
     if let Some(offset) = input.uboot_offset_bytes {
         let magic = read_device_bytes(&esc, dev, offset, 4)?;
-        let is_rksd = magic == b"RKSD";
-        let is_rkbo = magic == b"RKBO";
-        if !is_rksd && !is_rkbo {
+        // RK33xx era → RKSD/RKBO. RK35xx (3568/3576/3588) → RKNS or RK35.
+        // Same set as src/verify.rs::verify_image — keep them in sync; a
+        // truncated idbloader would otherwise pass the post-flash check on
+        // RK3588 boards (RKNS missing) and the operator would only find out
+        // at first power-on.
+        let valid = matches!(magic.as_slice(), b"RKSD" | b"RKBO" | b"RKNS" | b"RK35");
+        if !valid {
             bail!(
                 "U-Boot magic not found at offset {} in {} (got {:02x?}). \
                  The device may not have been flashed correctly.",

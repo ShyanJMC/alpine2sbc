@@ -35,10 +35,19 @@ fn ts() -> String {
         .to_string()
 }
 
+// Both file-loggers funnel through redact_log_line so secrets never reach disk.
+// `secret::redact_log_line` matches a curated set of high-signal patterns
+// (`$6$`/`$5$` shadow hashes, `BEGIN OPENSSH`, `Authorization: Bearer`,
+// `ghp_`/`AKIA…` API tokens) and replaces the whole line with a redaction
+// notice. Side-channel risk: a tool could print `password=hunter2` and we
+// won't catch it (hunter2 doesn't match a known secret pattern). For known-
+// shape secrets — which is what `apk add openssl-passwd` and chpasswd output
+// onto stderr — coverage is full.
 fn log_info(line: &str) {
     if let Some(m) = INFO_LOG.get() {
         if let Ok(mut f) = m.lock() {
-            let _ = writeln!(f, "[{}] {}", ts(), line);
+            let safe = crate::secret::redact_log_line(line);
+            let _ = writeln!(f, "[{}] {}", ts(), safe);
         }
     }
 }
@@ -46,7 +55,8 @@ fn log_info(line: &str) {
 fn log_error(line: &str) {
     if let Some(m) = ERROR_LOG.get() {
         if let Ok(mut f) = m.lock() {
-            let _ = writeln!(f, "[{}] {}", ts(), line);
+            let safe = crate::secret::redact_log_line(line);
+            let _ = writeln!(f, "[{}] {}", ts(), safe);
         }
     }
 }
@@ -246,6 +256,7 @@ pub fn which(program: &str) -> bool {
 }
 
 /// Returns the full path of `program` from PATH, or None.
+#[allow(dead_code)]
 pub fn which_path(program: &str) -> Option<String> {
     Command::new("sh")
         .args(["-c", &format!("command -v {}", program)])

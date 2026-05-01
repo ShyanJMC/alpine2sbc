@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -10,6 +11,18 @@ pub fn shutdown_requested() -> bool {
     SHUTDOWN_FLAG.get()
         .map(|f| f.load(Ordering::Relaxed))
         .unwrap_or(false)
+}
+
+/// Hard-bail if SIGINT/SIGTERM was raised. Cheap to call between long
+/// subprocesses (kernel `make`, `xz -9 -T0`, mke2fs walk, dd into image).
+/// Lets the caller fail fast with a clean error instead of leaving a half-
+/// partitioned image on disk because the foreground process group caught
+/// the signal and the Rust side never noticed.
+pub fn bail_if_aborted() -> anyhow::Result<()> {
+    if shutdown_requested() {
+        anyhow::bail!("Build aborted by signal (SIGINT/SIGTERM).");
+    }
+    Ok(())
 }
 
 /// Install SIGTERM and SIGINT handlers that set the global shutdown flag.
