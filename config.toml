@@ -65,13 +65,13 @@ name = "admin"
 #   mkpasswd -m sha-512                  (Debian: 'whois' pkg; Arch: 'mkpasswd')
 #   python3 -c "import crypt,getpass; print(crypt.crypt(getpass.getpass(), crypt.mksalt(crypt.METHOD_SHA512)))"
 # Paste the FULL `$6$<salt>$<hash>` string verbatim.
-password_hash = "$6$<salt>$<hash>"
+#password_hash = "$6$<salt>$<hash>"
 
 # password_plain — alternative for throwaway dev images. Hashed at build time
 # via `openssl passwd -6 -stdin`; the plaintext is NEVER written to the image,
 # only this config.toml on the build host. Avoid in production.
 # password_plain = "throwaway-dev-only"
-
+password_plain = "alpinerules"
 # Group memberships. `wheel` enables doas/sudo escalation. Missing groups are
 # auto-created with the next free system GID (900–999) and a warning logged.
 groups = ["wheel", "audio", "video", "netdev"]
@@ -145,6 +145,21 @@ network = [
     "nftables",
     "wireguard-tools",
     "curl",
+    # WiFi tooling. wpa_supplicant is the WPA/WPA2/WPA3 supplicant used by
+    # both ifupdown-ng (when `wireless-essid` / `wireless-key` are set on an
+    # iface) and by NetworkManager. `iw` is the modern nl80211 CLI; replaces
+    # the deprecated `iwconfig` from wireless-tools. Cheap (~3 MiB combined)
+    # and standard on any SBC that might attach a USB WiFi dongle.
+    "wpa_supplicant",
+    "iw",
+    # Drop-in alternatives, not enabled by default:
+    #   "networkmanager"           — full NM stack; pulls polkit, glib,
+    #                                 ~80 MiB. Add only if you need its
+    #                                 nmcli / dispatcher pipeline.
+    #   "networkmanager-wifi"     — NM WiFi plugin (requires networkmanager).
+    #   "networkmanager-cli"      — nmcli command (requires networkmanager).
+    #   "dhcp-client"             — ISC dhclient, deprecated upstream.
+    #                                 dhcpcd above covers the same use case.
 ]
 
 system = [
@@ -203,6 +218,30 @@ extra = [
 #
 # [network.dns]
 # nameservers = ["1.1.1.1", "9.9.9.9"]
+
+
+# ── [ntp] ────────────────────────────────────────────────────────────────────
+# Time synchronisation. The `chrony` package (already in [packages].system)
+# is auto-enabled in the default runlevel; this section drives chrony.conf
+# generation. Set `manage_config = false` to keep Alpine's stock chrony.conf
+# instead of the builder-generated one.
+#
+# Default behaviour (unconfigured) = client-only sync against pool.ntp.org.
+#
+# To turn the SBC into a stratum-10 NTP server for a LAN:
+#
+# [ntp]
+# enable_server  = true
+# allow_networks = ["192.168.0.0/16", "10.0.0.0/8"]
+# pool           = ["pool.ntp.org"]              # upstream client sources
+# servers        = ["time.cloudflare.com"]       # explicit upstream peers
+# rtcsync        = true                          # sync /dev/rtc0 every 11 min
+# initial_step   = true                          # jump (not slew) on boot if drift > 1s
+# bind_addresses = []                            # ["0.0.0.0", "::"] — bind everywhere
+#
+# Setting `enable_server = true` also opens UDP/123 in the nftables ruleset.
+# Setting it without `allow_networks` is rejected at validation time — a
+# server that allows nobody is almost certainly a misconfig.
 
 
 # ── [boot_firmware] ──────────────────────────────────────────────────────────

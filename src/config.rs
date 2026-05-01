@@ -20,6 +20,8 @@ pub struct Config {
     pub boot_firmware: Option<BootFirmwareConfig>,
     pub services: Option<ServicesConfig>,
     pub network: Option<NetworkConfig>,
+    #[serde(default)]
+    pub ntp: NtpConfig,
     pub publish: Option<PublishConfig>,
     /// SPEC-compatible kernel override (optional, takes precedence over board.toml)
     pub kernel: Option<KernelOverride>,
@@ -175,6 +177,91 @@ pub struct NetworkConfig {
 pub struct DnsConfig {
     #[serde(default)]
     pub nameservers: Vec<String>,
+}
+
+// ── [ntp] ─────────────────────────────────────────────────────────────────────
+
+/// NTP / time-sync configuration. Drives chrony.conf generation in phase 5.
+/// Default = client-only against a public pool (matches Alpine's stock chrony
+/// shipped config). Setting `enable_server = true` plus at least one entry in
+/// `allow_networks` flips the daemon into server mode and opens UDP/123 in
+/// the nftables ruleset.
+#[derive(Debug, Deserialize, Clone)]
+pub struct NtpConfig {
+    /// Render and install /etc/chrony/chrony.conf during rootfs build. When
+    /// false, Alpine's stock client-only config from the chrony package is
+    /// left in place (still functional — chrony pool default reaches the
+    /// public pool.ntp.org). Set to true to take ownership of the file.
+    #[serde(default = "bool_true")]
+    pub manage_config: bool,
+
+    /// Upstream pool servers. Each line becomes `pool <host> iburst`. iburst
+    /// makes the initial sync converge in seconds rather than the default
+    /// minutes-long polling — matters on every boot of a board whose RTC may
+    /// have drifted while powered off. Empty = no pool line (server-only mode
+    /// against `peers`).
+    #[serde(default = "default_ntp_pool")]
+    pub pool: Vec<String>,
+
+    /// Manual peer servers (NTP `server` lines). Use for organisations that
+    /// run their own internal stratum-2 boxes and want deterministic upstream.
+    #[serde(default)]
+    pub servers: Vec<String>,
+
+    /// Enable serving NTP to network clients. When true:
+    ///   - chrony.conf gets `allow <net>` for each entry in allow_networks
+    ///   - nftables ruleset opens UDP/123 inbound
+    /// Without `allow_networks` set, server mode is meaningless (chrony binds
+    /// the port but rejects every query). Default false: a tiny SBC is rarely
+    /// the right NTP source for a LAN, but the option is one config line away.
+    #[serde(default)]
+    pub enable_server: bool,
+
+    /// CIDR networks permitted to query this NTP server. Examples:
+    ///   ["192.168.0.0/16", "10.0.0.0/8"]   — RFC1918 LANs
+    ///   ["fd00::/8"]                       — IPv6 ULA
+    /// Empty + enable_server=true is rejected at validation time — a server
+    /// that allows nobody is almost certainly a misconfig.
+    #[serde(default)]
+    pub allow_networks: Vec<String>,
+
+    /// Sync the kernel's /dev/rtc0 to system time every 11 minutes. Critical
+    /// on SBC boards whose RTC is a cheap ±30s/month part — without it the
+    /// chip drifts unbounded between reboots and apk certificate validation
+    /// breaks on the first boot after a long power-off.
+    #[serde(default = "bool_true")]
+    pub rtcsync: bool,
+
+    /// Step the clock (jump, not slew) if the offset exceeds 1.0 s during the
+    /// first 3 measurements. Without this any fresh boot whose RTC was wrong
+    /// by more than the default 0.1 s slew rate stays out of sync for hours.
+    #[serde(default = "bool_true")]
+    pub initial_step: bool,
+
+    /// Bind chronyd to specific addresses. Empty = bind 0.0.0.0 + ::, which
+    /// is fine when the firewall does the gating. Set to e.g. ["192.168.1.5"]
+    /// to limit reachability without relying on nftables.
+    #[serde(default)]
+    pub bind_addresses: Vec<String>,
+}
+
+fn default_ntp_pool() -> Vec<String> {
+    vec!["pool.ntp.org".to_string()]
+}
+
+impl Default for NtpConfig {
+    fn default() -> Self {
+        NtpConfig {
+            manage_config: true,
+            pool: default_ntp_pool(),
+            servers: vec![],
+            enable_server: false,
+            allow_networks: vec![],
+            rtcsync: true,
+            initial_step: true,
+            bind_addresses: vec![],
+        }
+    }
 }
 
 // ── [publish] ─────────────────────────────────────────────────────────────────

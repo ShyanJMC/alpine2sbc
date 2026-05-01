@@ -20,6 +20,7 @@ mod image;
 mod inherit;
 mod kernel;
 mod kernel_info;
+mod ntp;
 mod progress;
 mod publish;
 mod retry;

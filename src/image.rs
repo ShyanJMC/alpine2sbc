@@ -546,6 +546,17 @@ fn populate_rootfs_partition(
             // real user's uid/gid.
             chown_image_to_root(&rootfs_img, rootfs_dir)
                 .context("debugfs chown-to-root failed")?;
+            // Restore non-zero ownership recorded by apk DB (e.g. shadow gid=42
+            // on /usr/sbin/unix_chkpwd, wheel gid=10 on /usr/bin/crontab).
+            // chown_image_to_root just flattened everything to 0:0; PAM/login
+            // refuse to honour setgid binaries whose gid no longer matches the
+            // group that holds /etc/shadow read access. Mode bits are also
+            // re-applied here as a belt-and-braces measure in case mke2fs -d
+            // didn't preserve a host-side chmod (some e2fsprogs versions
+            // mishandle suid bits when the host process can't satisfy
+            // CAP_FSETID for non-owned uid mappings).
+            apply_apk_overrides_in_image(&rootfs_img, rootfs_dir)
+                .context("debugfs apply apk-DB ownership/mode overrides")?;
             // Fix ownership of /home/<user> inside the ext4 image. See the comment
             // in create_image() for the full rationale — short version: host UID
             // leaks into target inodes, breaks sshd StrictModes + write perms.
@@ -748,6 +759,71 @@ fn chown_image_to_root(image: &Path, rootfs_dir: &Path) -> Result<()> {
     if !out.status.success() {
         bail!(
             "debugfs chown-to-root failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    Ok(())
+}
+
+/// Re-apply apk-DB-recorded ownership (and mode permission bits) to inodes
+/// inside the ext4 image. Runs AFTER `chown_image_to_root` (which sif's every
+/// inode to 0:0) so the small set of files that need a non-zero gid (shadow
+/// 42, wheel 10, …) get their correct ownership back.
+///
+/// `set_inode_field <path> mode <oct>` with the apk's 12-bit permission word
+/// would zero the S_IFREG/S_IFDIR file-type bits in i_mode and corrupt the
+/// inode. Use the `set_inode_field <path> i_mode` form is identical — there
+/// is no debugfs command that masks-and-merges. Instead we OR the file-type
+/// in by reading the existing mode out of the staging tree (which mirrors
+/// the on-disk inode for everything we care about: regular files vs. dirs).
+/// For directories the apk override is rare enough we accept reading the
+/// host mode bits.
+fn apply_apk_overrides_in_image(image: &Path, rootfs_dir: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let overrides = crate::rootfs::parse_apk_overrides(rootfs_dir)?;
+    if overrides.is_empty() {
+        return Ok(());
+    }
+    let img_str = image.to_str().context("Non-UTF8 image path")?;
+    let mut script = String::new();
+    let mut count = 0usize;
+    for (rel, uid, gid, mode) in &overrides {
+        let host_path = rootfs_dir.join(rel);
+        let meta = match std::fs::symlink_metadata(&host_path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let img_path = format!("/{}", rel);
+        // Always restore uid/gid (cheap, idempotent vs chown_image_to_root).
+        script.push_str(&format!("sif \"{}\" uid {}\n", img_path, uid));
+        script.push_str(&format!("sif \"{}\" gid {}\n", img_path, gid));
+        // i_mode = (host_type_bits & 0o170000) | apk_mode_perms
+        let host_mode = meta.permissions().mode();
+        let type_bits = host_mode & 0o170000;
+        let full_mode = type_bits | (mode & 0o7777);
+        script.push_str(&format!(
+            "set_inode_field \"{}\" mode 0x{:04x}\n",
+            img_path, full_mode
+        ));
+        count += 1;
+    }
+    if count == 0 {
+        return Ok(());
+    }
+    let mut child = std::process::Command::new("debugfs")
+        .args(["-w", img_str, "-f", "/dev/stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .context("spawn debugfs for apk-overrides")?;
+    child.stdin.as_mut().unwrap().write_all(script.as_bytes())?;
+    let out = child.wait_with_output().context("debugfs apk-overrides wait")?;
+    if !out.status.success() {
+        bail!(
+            "debugfs apk-overrides failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
     }
