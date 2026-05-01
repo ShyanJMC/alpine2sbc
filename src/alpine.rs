@@ -1,9 +1,11 @@
 use anyhow::{bail, Context, Result};
-use log::info;
+use log::{info, warn};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::checksum::{parse_sha256_file, verify_sha256};
+use crate::retry::{download_with_retry, DownloadSpec, RetryConfig};
 
 fn alpine_cdn_base(version: &str) -> String {
     if version == "edge" {
@@ -24,25 +26,32 @@ fn minirootfs_sha256_url(version: &str, arch: &str) -> String {
 }
 
 /// Download a URL to `dest`, overwriting it. Returns bytes written.
+///
+/// Uses `retry::download_with_retry` (curl-backed, exponential backoff,
+/// permanent-vs-transient HTTP error classification). Forces a fresh fetch
+/// each call by clearing `dest` first — callers that want cache-aware
+/// download should call retry::download_with_retry directly with a
+/// checksum, since download_with_retry skips existing files.
 pub fn download_file(url: &str, dest: &Path) -> Result<u64> {
-    info!("Downloading {}", url);
-    let client = reqwest::blocking::Client::builder()
-        .user_agent("alpine2sbc/0.1")
-        .build()
-        .context("Failed to build HTTP client")?;
-    let mut resp = client
-        .get(url)
-        .send()
-        .with_context(|| format!("HTTP GET failed: {}", url))?;
-    if !resp.status().is_success() {
-        bail!("HTTP {} for URL: {}", resp.status(), url);
+    if dest.exists() {
+        let _ = std::fs::remove_file(dest);
     }
-    let mut file =
-        std::fs::File::create(dest).with_context(|| format!("Cannot create: {}", dest.display()))?;
-    let n = resp
-        .copy_to(&mut file)
-        .with_context(|| format!("Error writing download to: {}", dest.display()))?;
-    Ok(n)
+    let spec = DownloadSpec {
+        url: url.to_string(),
+        dest: dest.to_path_buf(),
+        expected_sha256: None,
+        description: dest
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| url.to_string()),
+        retry: RetryConfig::default(),
+        resumable: false,
+    };
+    download_with_retry(&spec)?;
+    let bytes = std::fs::metadata(dest)
+        .with_context(|| format!("Cannot stat downloaded file: {}", dest.display()))?
+        .len();
+    Ok(bytes)
 }
 
 /// For Alpine edge, fetch latest-releases.yaml and return (tarball_filename, sha256_hex).
@@ -54,14 +63,35 @@ fn resolve_edge_release(arch: &str) -> Result<(String, String)> {
     info!("Resolving Alpine edge release from {}", yaml_url);
     let client = reqwest::blocking::Client::builder()
         .user_agent("alpine2sbc/0.1")
+        .timeout(Duration::from_secs(30))
         .build()
         .context("Failed to build HTTP client")?;
-    let body = client
-        .get(&yaml_url)
-        .send()
-        .with_context(|| format!("HTTP GET failed: {}", yaml_url))?
-        .text()
-        .context("Failed to read latest-releases.yaml")?;
+    // 3-attempt retry with exponential backoff (2s, 4s) — the YAML is small
+    // (a few KiB) so curl-backed download_with_retry would be overkill; a
+    // bare reqwest loop is enough.
+    let mut body: Option<String> = None;
+    let mut last_err: Option<String> = None;
+    for attempt in 0..3u32 {
+        if attempt > 0 {
+            let delay = Duration::from_secs(2u64 << (attempt - 1));
+            warn!(
+                "latest-releases.yaml fetch attempt {}/3 failed — retrying in {:?}: {}",
+                attempt, delay, last_err.as_deref().unwrap_or("?")
+            );
+            std::thread::sleep(delay);
+        }
+        match client.get(&yaml_url).send().and_then(|r| r.error_for_status()) {
+            Ok(resp) => match resp.text() {
+                Ok(t) => { body = Some(t); break; }
+                Err(e) => last_err = Some(e.to_string()),
+            },
+            Err(e) => last_err = Some(e.to_string()),
+        }
+    }
+    let body = body.with_context(|| format!(
+        "Failed to fetch {} after retries: {}",
+        yaml_url, last_err.as_deref().unwrap_or("?")
+    ))?;
 
     // Parse YAML manually. Format: bare `-` starts each block,
     // `flavor: alpine-minirootfs` identifies the right one.
@@ -130,11 +160,21 @@ fn download_versioned_minirootfs(
         info!("Cached minirootfs checksum mismatch — re-downloading");
     }
 
-    let url = minirootfs_url(alpine_version, arch);
-    download_file(&url, &tarball_path)
-        .with_context(|| format!("Failed to download Alpine {} minirootfs", alpine_version))?;
-    verify_sha256(&tarball_path, &expected_hash)
-        .context("Alpine minirootfs checksum verification failed")?;
+    // Mirror fallback: try dl-cdn first, then fall back through the
+    // ALPINE_MIRRORS list. Versioned releases are stable across mirrors —
+    // the SHA-256 we just fetched applies regardless of which mirror serves
+    // the tarball, so a failed dl-cdn doesn't block the build.
+    let path_suffix = format!(
+        "v{}/releases/{}/{}",
+        alpine_version, arch, tarball_name
+    );
+    crate::retry::download_alpine_with_mirrors(
+        &path_suffix,
+        &tarball_path,
+        &expected_hash,
+        &format!("Alpine {} minirootfs", alpine_version),
+    )
+    .with_context(|| format!("Failed to download Alpine {} minirootfs", alpine_version))?;
 
     info!("Alpine {} minirootfs ready: {}", alpine_version, tarball_path.display());
     Ok(tarball_path)
@@ -151,16 +191,27 @@ fn download_edge_minirootfs(download_dir: &Path, arch: &str) -> Result<PathBuf> 
             return Ok(tarball_path);
         }
         info!("Cached edge minirootfs checksum mismatch — re-downloading");
+        let _ = std::fs::remove_file(&tarball_path);
     }
 
+    // Edge tarballs are not mirrored consistently — the YAML pin we just
+    // resolved came from dl-cdn, and other mirrors may carry a different
+    // (lagging) edge build. Use single-mirror retry; checksum mismatch
+    // would catch any divergence anyway.
     let url = format!(
         "https://dl-cdn.alpinelinux.org/alpine/edge/releases/{}/{}",
         arch, tarball_name
     );
-    download_file(&url, &tarball_path)
+    let spec = DownloadSpec {
+        url,
+        dest: tarball_path.clone(),
+        expected_sha256: Some(expected_hash),
+        description: format!("Alpine edge minirootfs ({})", arch),
+        retry: RetryConfig::default(),
+        resumable: true,
+    };
+    download_with_retry(&spec)
         .context("Failed to download Alpine edge minirootfs")?;
-    verify_sha256(&tarball_path, &expected_hash)
-        .context("Alpine edge minirootfs checksum verification failed")?;
 
     info!("Alpine edge minirootfs ready: {}", tarball_path.display());
     Ok(tarball_path)

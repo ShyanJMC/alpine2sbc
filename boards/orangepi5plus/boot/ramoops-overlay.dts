@@ -1,0 +1,49 @@
+/*
+ * Ramoops persistent panic capture for Orange Pi 5 Plus.
+ *
+ * This file is appended verbatim to the board's top-level .dts in the kernel
+ * source tree (arch/arm64/boot/dts/rockchip/rk3588-orangepi-5-plus.dts) by
+ * src/kernel.rs::apply_ramoops_overlay before `make dtbs`. The standard
+ * `&{/path}` augmentation syntax extends the existing reserved-memory node
+ * defined in rk3588.dtsi without redeclaring its address/size cells.
+ *
+ * Address choice — 0x00110000:
+ *   RK3588 mainline rk3588.dtsi reserves only `scmi_shmem@10f000` (256 bytes)
+ *   in low DRAM. Address 0x110000 sits immediately after it and below the
+ *   kernel image load address (0x00280000), so the region collides with
+ *   neither ATF/BL31 nor kernel text/data. This is the same address used by
+ *   vendor RK3588 BSP DTSes (rockchip-linux kernel) for their own ramoops
+ *   nodes — well-known-safe.
+ *
+ * Layout (total = 704 KiB used in a 960 KiB reservation):
+ *   record-size  = 0x20000 (128 KiB) — one slot per dmesg dump on panic
+ *   console-size = 0x80000 (512 KiB) — rolling capture of every console=
+ *                                       printk, so partial pre-panic output
+ *                                       survives even if the panic itself
+ *                                       didn't reach kmsg_dumper
+ *   pmsg-size    = 0x08000  (32 KiB) — userspace breadcrumbs via /dev/pmsg0
+ *                                       (firstboot.sh / save-bootlog can
+ *                                       leave markers across reboot)
+ *   ftrace-size  = 0x08000  (32 KiB) — per-CPU ftrace ring snapshot if
+ *                                       ftrace_dump_on_oops is set
+ *
+ * Recovery flow:
+ *   1. kernel panics, ramoops driver writes ring buffer + console tail to
+ *      0x00110000-0x002000ff DRAM region
+ *   2. RK3588 PSU stays up across a warm reset, so DRAM contents survive
+ *   3. next boot, pstore_ram driver re-reads the region, exposes files
+ *      under /sys/fs/pstore/ (dmesg-ramoops-N, console-ramoops-0, ...)
+ *   4. save-bootlog OpenRC service drains them to /boot/log/panic/<ts>_*
+ *   5. operator pulls SD, mounts on a PC, reads /boot/log/panic/
+ */
+
+&{/reserved-memory} {
+	ramoops@110000 {
+		compatible = "ramoops";
+		reg = <0x0 0x00110000 0x0 0x000f0000>;
+		record-size = <0x00020000>;
+		console-size = <0x00080000>;
+		pmsg-size = <0x00008000>;
+		ftrace-size = <0x00008000>;
+	};
+};

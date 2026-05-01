@@ -33,6 +33,7 @@ struct FirmwareManifest {
 }
 
 #[derive(Debug, Deserialize)]
+#[allow(dead_code)]
 struct FirmwareManifestMeta {
     board: String,
     kernel_version: String,
@@ -174,45 +175,40 @@ fn build_kernel(
         }
         run_in_chroot(&chroot_dir, "cd /build/kernel-src && make ARCH=arm64 olddefconfig")
             .context("olddefconfig failed")?;
-        // Purge stale .ko files so modpost doesn't process modules disabled by this fragment run.
-        // Modules disabled via CONFIG_X=n won't be re-linked, so they'll be absent from modpost input.
+        // Purge stale .ko files so modpost doesn't process modules disabled by this
+        // fragment run. Modules disabled via CONFIG_X=n won't be re-linked, so any
+        // .ko left over from a previous fragment iteration would still be picked up
+        // by modpost as an undefined-symbol target. This was the source of the
+        // `iommu_get_dma_cookie [rknpu.ko] undefined` error before the fragment
+        // had the correct ROCKCHIP_RKNPU=n entry.
         run_in_chroot(&chroot_dir, "find /build/kernel-src -name '*.ko' -delete 2>/dev/null || true")
             .context("Failed to purge stale .ko files")?;
-        // olddefconfig may re-enable =n options via Kconfig `select` chains.
-        // Re-apply =n entries directly with scripts/config, which edits .config without
-        // going through Kconfig enforcement. Then clear auto.conf so `make` regenerates
-        // it from our updated .config on the next build invocation.
-        // scripts/config uses #!/usr/bin/env bash — ensure bash is present even on resumed builds.
-        apk_add(&chroot_dir, &["bash"])?;
-        for frag in &fragments {
-            if let Some(src) = board.resolve_fragment(frag) {
-                let content = std::fs::read_to_string(&src)
-                    .with_context(|| format!("Cannot read fragment for force-disable pass: {}", frag))?;
-                let disable_args: Vec<String> = content
-                    .lines()
-                    .filter(|l| !l.starts_with('#') && l.ends_with("=n"))
-                    .map(|l| l[..l.len() - 2].to_string())
-                    .collect();
-                if !disable_args.is_empty() {
-                    let cmd = disable_args
-                        .iter()
-                        .map(|cfg| format!("scripts/config --disable {}", cfg))
-                        .collect::<Vec<_>>()
-                        .join(" && ");
-                    info!("Force-disabling {} config(s) from {}", disable_args.len(), frag);
-                    run_in_chroot(&chroot_dir, &format!("cd /build/kernel-src && {}", cmd))
-                        .with_context(|| format!("scripts/config force-disable failed for {}", frag))?;
-                }
+    }
+
+    // Podman kernel-feature audit. The user's package list (`config.packages`)
+    // controls whether the image carries podman; if it does, the kernel must
+    // expose USER_NS / CGROUP_V2 / OVERLAY / VETH / namespace + seccomp +
+    // netfilter symbols, otherwise `podman run` fails at runtime with cryptic
+    // `OCI runtime create failed: cannot setup uid map` etc. Catch the
+    // mismatch at kernel-build time, after fragments + olddefconfig settled,
+    // so a config drift in the Armbian defconfig doesn't ship a broken image.
+    let wants_podman = config.packages.all_packages().iter().any(|p|
+        p == "podman" || p == "fuse-overlayfs" || p == "slirp4netns" || p == "crun"
+    );
+    if wants_podman {
+        let kconfig_path = kern_src_dir.join(".config");
+        if kconfig_path.exists() {
+            let kconfig = std::fs::read_to_string(&kconfig_path)
+                .with_context(|| format!("Cannot read {}", kconfig_path.display()))?;
+            let missing = crate::hardening::check_podman_kernel_features(&kconfig);
+            if !missing.is_empty() {
+                log::warn!(
+                    "Podman is in the package set but the kernel .config is missing required symbols:\n{}\n\
+                     Add the missing symbols to a board boot/*.config fragment and rebuild.",
+                    missing.join("\n")
+                );
             }
         }
-        // Clear kconfig cache so `make` picks up the scripts/config edits above.
-        run_in_chroot(
-            &chroot_dir,
-            "rm -f /build/kernel-src/include/config/auto.conf \
-                    /build/kernel-src/include/config/tristate.conf \
-                    /build/kernel-src/include/generated/autoconf.h",
-        )
-        .context("Failed to clear kconfig cache")?;
     }
 
     // Skip build if artifacts already exist (resume after successful prior run)
@@ -230,8 +226,15 @@ fn build_kernel(
         });
     }
 
+    // Optional: inject a ramoops reserved-memory node into the board's DTS
+    // before `make dtbs` so kernel panics survive a warm reset and end up in
+    // /sys/fs/pstore on next boot. Boards opt in by shipping a
+    // boot/ramoops-overlay.dts file; absent file = no-op for that board.
+    apply_ramoops_overlay(&kern_src_dir, board)?;
+
     // 5. Build kernel image, modules, and DTBs
     info!("Building kernel (this will take a while)…");
+    crate::guard::bail_if_aborted()?;
     run_in_chroot(
         &chroot_dir,
         "cd /build/kernel-src && make ARCH=arm64 -j$(nproc) Image modules dtbs",
@@ -239,6 +242,7 @@ fn build_kernel(
     .context("Kernel build failed")?;
 
     // 6. Install modules into a staging dir, then tar them up
+    crate::guard::bail_if_aborted()?;
     std::fs::create_dir_all(&modules_dir)?;
     run_in_chroot(
         &chroot_dir,
@@ -246,6 +250,7 @@ fn build_kernel(
     )
     .context("modules_install failed")?;
 
+    crate::guard::bail_if_aborted()?;
     run_streaming(
         "tar",
         &["-czf", modules_tar.to_str().unwrap(), "-C", modules_dir.to_str().unwrap(), "."],
@@ -268,6 +273,71 @@ fn build_kernel(
         modules_tar: Some(modules_tar),
         apk_path: None,
     })
+}
+
+// ── Ramoops DTS overlay ───────────────────────────────────────────────────────
+
+/// If the board ships a `boot/ramoops-overlay.dts`, append it to the board's
+/// top-level DTS in the kernel source tree before `make dtbs`. The standard
+/// `&{/path}` augmentation syntax extends an existing node; on RK3588 the
+/// reserved-memory node is defined in rk3588.dtsi, so the append produces a
+/// merged tree without redeclaring address/size cells.
+///
+/// Idempotent: skips if a `ramoops@` token is already present in the DTS,
+/// which is what allows resumed builds (`!fresh`) to re-enter without
+/// double-injecting the node and tripping a dtc duplicate-node error.
+fn apply_ramoops_overlay(kern_src_dir: &Path, board: &GenericBoard) -> Result<()> {
+    let overlay_file = board.boot_dir().join("ramoops-overlay.dts");
+    if !overlay_file.exists() {
+        return Ok(());
+    }
+
+    let dtb_rel = board
+        .toml
+        .firmware
+        .as_ref()
+        .and_then(|f| f.dtb_path.as_deref())
+        .context("[firmware].dtb_path must be set for ramoops overlay injection")?;
+    // dtb_path is "rockchip/rk3588-orangepi-5-plus.dtb" → DTS at the same
+    // relative path with .dts extension under arch/arm64/boot/dts/.
+    let dts_rel = dtb_rel
+        .strip_suffix(".dtb")
+        .with_context(|| format!("[firmware].dtb_path must end in .dtb, got {}", dtb_rel))?;
+    let dts_path = kern_src_dir.join(format!("arch/arm64/boot/dts/{}.dts", dts_rel));
+    if !dts_path.exists() {
+        bail!(
+            "Cannot append ramoops overlay: DTS not found at {}. Kernel tree may use a different layout for this board's source.",
+            dts_path.display()
+        );
+    }
+
+    let existing = std::fs::read_to_string(&dts_path)
+        .with_context(|| format!("read {}", dts_path.display()))?;
+    if existing.contains("ramoops@") {
+        info!(
+            "ramoops node already present in {}; skipping overlay append",
+            dts_path.display()
+        );
+        return Ok(());
+    }
+
+    let overlay = std::fs::read_to_string(&overlay_file)
+        .with_context(|| format!("read {}", overlay_file.display()))?;
+
+    let mut combined = existing;
+    if !combined.ends_with('\n') {
+        combined.push('\n');
+    }
+    combined.push('\n');
+    combined.push_str(&overlay);
+    std::fs::write(&dts_path, combined)
+        .with_context(|| format!("write {}", dts_path.display()))?;
+
+    info!(
+        "Appended ramoops overlay to {}",
+        dts_path.display()
+    );
+    Ok(())
 }
 
 // ── APK mode ──────────────────────────────────────────────────────────────────

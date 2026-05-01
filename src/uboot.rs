@@ -2,7 +2,6 @@ use anyhow::{bail, Context, Result};
 use log::info;
 use std::path::{Path, PathBuf};
 
-use crate::alpine::download_file;
 use crate::board::GenericBoard;
 use crate::checksum::verify_sha256;
 use crate::chroot::{apk_add, run_in_chroot, setup_chroot};
@@ -44,6 +43,17 @@ fn uboot_mode<'a>(config: &'a Config, board: &'a GenericBoard) -> &'a str {
 
 // ── Prebuilt ──────────────────────────────────────────────────────────────────
 
+/// Public entry for prebuilt-only fetch — call from phase 2 prefetch in
+/// parallel with the minirootfs download. Skips minirootfs/chroot setup
+/// entirely since prebuilt mode doesn't need a chroot.
+pub fn download_uboot_prebuilt(
+    workdir: &Path,
+    config: &Config,
+    board: &GenericBoard,
+) -> Result<Vec<PathBuf>> {
+    download_prebuilt(workdir, config, board)
+}
+
 fn download_prebuilt(
     workdir: &Path,
     config: &Config,
@@ -75,18 +85,25 @@ fn download_prebuilt(
                 return Ok(vec![dest]);
             }
             info!("Cached U-Boot checksum mismatch — re-downloading");
+            let _ = std::fs::remove_file(&dest);
         } else {
             info!("Cached U-Boot found (no checksum configured) — skipping download");
             return Ok(vec![dest]);
         }
     }
 
-    download_file(url, &dest)
+    // Retry-backed (curl) with checksum verify — transient HTTP errors get
+    // exponential backoff; permanent (404/403) bail immediately.
+    let spec = crate::retry::DownloadSpec {
+        url: url.to_string(),
+        dest: dest.clone(),
+        expected_sha256: sha256.map(|s| s.to_string()),
+        description: format!("U-Boot prebuilt {}", filename),
+        retry: crate::retry::RetryConfig::default(),
+        resumable: true,
+    };
+    crate::retry::download_with_retry(&spec)
         .with_context(|| format!("Failed to download U-Boot prebuilt: {}", url))?;
-
-    if let Some(hash) = sha256 {
-        verify_sha256(&dest, hash).context("U-Boot prebuilt checksum verification failed")?;
-    }
 
     info!("U-Boot prebuilt ready: {}", dest.display());
     Ok(vec![dest])
@@ -198,6 +215,7 @@ fn build_uboot(
         )
     };
     info!("Building U-Boot with defconfig: {}", defconfig);
+    crate::guard::bail_if_aborted()?;
     run_in_chroot(&chroot_dir, &build_cmd).context("U-Boot build failed")?;
 
     // Collect output blobs
