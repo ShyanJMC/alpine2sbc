@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 use anyhow::{bail, Context, Result};
 use log::warn;
 use serde::{Deserialize, Serialize};

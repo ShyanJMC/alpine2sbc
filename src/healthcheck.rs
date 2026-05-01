@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 use log::warn;
 
 // ── Health check report ───────────────────────────────────────────────────────

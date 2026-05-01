@@ -30,6 +30,7 @@ pub struct Config {
 // ── [image] ───────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Deserialize)]
+#[allow(dead_code)]
 pub struct ImageConfig {
     pub board: String,
     pub alpine_version: String,

@@ -17,6 +17,7 @@ impl ChrootMethod {
         None
     }
 
+    #[allow(dead_code)]
     pub fn name(&self) -> &str {
         match self { ChrootMethod::Bwrap => "bwrap", ChrootMethod::Proot => "proot" }
     }

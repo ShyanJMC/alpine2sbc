@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 use anyhow::Result;
 use log::warn;
 use std::path::Path;

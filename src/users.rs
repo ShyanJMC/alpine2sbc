@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 use anyhow::{bail, Result};
 use log::warn;
 

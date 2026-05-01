@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 use anyhow::{Context, Result};
 use log::{info, warn};
 use std::collections::HashMap;
@@ -196,7 +197,7 @@ mod tests {
 
     #[test]
     fn no_matches_when_empty_advisories() {
-        let installed: std::collections::HashMap<String, String> =
+        let _installed: std::collections::HashMap<String, String> =
             [("openssh".to_string(), "9.8p1-r0".to_string())].into_iter().collect();
         // Simulated: no advisories → empty result
         let matches: Vec<CveMatch> = vec![];

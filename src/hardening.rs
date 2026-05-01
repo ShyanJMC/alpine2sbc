@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 use std::collections::HashMap;
 
 // ── Security config structures ────────────────────────────────────────────────
@@ -309,8 +310,12 @@ pub fn generate_issue(hostname: &str, board_display: &str) -> String {
 // ── Podman kernel feature checker ─────────────────────────────────────────────
 
 pub const PODMAN_REQUIRED_CONFIGS: &[(&str, &str)] = &[
+    // CONFIG_CGROUP_V2 is NOT a real Kconfig symbol — cgroup-v2 is enabled by
+    // CONFIG_CGROUPS=y (single hierarchy controlled at runtime via cmdline
+    // `cgroup_no_v1=all` or by systemd's unified hierarchy default). Listing
+    // it here produced a "missing required symbol" warning on every build.
     ("CONFIG_USER_NS", "y"),
-    ("CONFIG_CGROUP_V2", "y"),
+    ("CONFIG_CGROUPS", "y"),
     ("CONFIG_CGROUP_BPF", "y"),
     ("CONFIG_OVERLAY_FS", "m"),
     ("CONFIG_VETH", "m"),

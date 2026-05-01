@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 use indicatif::{ProgressBar, ProgressStyle};
 use log::{debug, info, warn};
 use std::io::IsTerminal;
