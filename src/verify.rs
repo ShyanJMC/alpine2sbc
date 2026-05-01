@@ -106,10 +106,102 @@ pub fn verify_rootfs(
         }
     }
 
+    // Boot-chain wiring: PID 1 → busybox → /etc/inittab → openrc runlevels.
+    //
+    // Each link in this chain has failed at least once on this codebase, with
+    // the symptoms ranging from "kernel panic — no working init" to "login:
+    // appears with zero services started". Failure modes silenced by ordinary
+    // file-existence checks:
+    //   * /sbin/init replaced by an apk upgrade with something other than the
+    //     busybox symlink → kernel falls through to "no working init".
+    //   * /etc/inittab missing the openrc lines (e.g. someone edits the
+    //     write_inittab template and drops a line) → busybox-init falls back
+    //     to its hardcoded default (askfirst /bin/sh + getty) → "directly to
+    //     login screen, openrc never ran" — exactly the perceived symptom.
+    //   * /etc/runlevels/{sysinit,boot,default} dir empty → openrc command
+    //     succeeds but starts nothing — networking, sshd, firewall all silent.
+    verify_boot_chain(rootfs, &mut r);
+
     // Inode estimate
     check_inode_estimate(rootfs, image_size_mib, &mut r);
 
     Ok(r)
+}
+
+fn verify_boot_chain(rootfs: &Path, r: &mut VerifyReport) {
+    // /sbin/init must resolve to /bin/busybox. Two valid forms in practice:
+    // a relative symlink (`../bin/busybox`) or an absolute one (`/bin/busybox`).
+    // We accept either; what matters is the eventual on-disk target is the
+    // busybox binary, since that's the only PID 1 we install.
+    let init = rootfs.join("sbin/init");
+    match std::fs::read_link(&init) {
+        Ok(target) => {
+            let s = target.to_string_lossy();
+            let resolves_to_busybox = s.ends_with("bin/busybox") || s == "/bin/busybox";
+            if !resolves_to_busybox {
+                r.error(format!(
+                    "/sbin/init points to '{}' instead of busybox — kernel will panic with \
+                     'no working init found' or fall through to a non-functional PID 1",
+                    s
+                ));
+            }
+        }
+        Err(_) => {
+            // Plain file is OK only if it actually IS the busybox binary; we
+            // don't try to compare bytes here. Most likely an apk regression.
+            if !init.exists() {
+                r.error("/sbin/init missing — kernel will panic at handover");
+            } else {
+                r.warn("/sbin/init is not a symlink — expected '/bin/busybox'");
+            }
+        }
+    }
+
+    // inittab must drive openrc through all three runlevels. Lines are matched
+    // after trim() to ignore optional indentation / surrounding whitespace.
+    let inittab = rootfs.join("etc/inittab");
+    if let Ok(content) = std::fs::read_to_string(&inittab) {
+        let needed: &[(&str, &str)] = &[
+            ("::sysinit:/sbin/openrc sysinit", "openrc sysinit runlevel"),
+            ("::wait:/sbin/openrc boot",       "openrc boot runlevel"),
+            ("::wait:/sbin/openrc default",    "openrc default runlevel"),
+        ];
+        for (line, label) in needed {
+            let present = content.lines().any(|l| l.trim() == *line);
+            if !present {
+                r.error(format!(
+                    "/etc/inittab missing line for {} (`{}`) — \
+                     busybox-init will fall back to its hardcoded default \
+                     (no openrc, no networking, no sshd)",
+                    label, line
+                ));
+            }
+        }
+        // At least one getty must respawn or the box is unloggable even when
+        // the rest of init is healthy.
+        let has_getty = content.lines().any(|l| l.contains("respawn:/sbin/getty"));
+        if !has_getty {
+            r.error("/etc/inittab has no respawn:/sbin/getty line — no console login possible");
+        }
+    } else {
+        r.error("/etc/inittab unreadable");
+    }
+
+    // openrc reads /etc/runlevels/<level>/ for which init scripts to start.
+    // Empty dir → openrc command succeeds but starts nothing. Each runlevel
+    // must contain at least one symlink for the chain to be meaningful.
+    for level in &["sysinit", "boot", "default"] {
+        let dir = rootfs.join(format!("etc/runlevels/{}", level));
+        let count = std::fs::read_dir(&dir)
+            .map(|it| it.flatten().count())
+            .unwrap_or(0);
+        if count == 0 {
+            r.error(format!(
+                "/etc/runlevels/{} is empty — openrc {} runlevel will start no services",
+                level, level
+            ));
+        }
+    }
 }
 
 fn verify_extlinux_paths(extlinux: &Path, rootfs: &Path, r: &mut VerifyReport) {
