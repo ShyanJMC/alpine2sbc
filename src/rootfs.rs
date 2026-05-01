@@ -53,13 +53,40 @@ pub fn assemble_rootfs(
         }
     }
 
+    // 7. Verify rootfs structure before phase 6 packs it into an image.
+    //
+    // Every failure caught here is one that would otherwise surface only at
+    // first boot of a flashed SD: missing vmlinuz/initramfs/extlinux.conf, a
+    // dangling FDT path, a kernel that's been corrupted by a half-extracted
+    // tar (no ARM64 magic), an inittab/fstab that apk silently stomped (so
+    // the build looks "succeeded" but the board has no way to find /). Cheap
+    // to run on the staging tree (filesystem walk + magic-byte reads), so
+    // there is no reason to defer it to a downstream `verify` subcommand —
+    // bail the build now instead of producing an unbootable .img.xz.
+    crate::verify::verify_rootfs(
+        &rootfs,
+        board.name(),
+        &kernel.version,
+        board.dts(),
+        config.image.image_size_mib,
+    )
+    .context("rootfs structural verification failed")?
+    .into_result()
+    .context("rootfs has missing or invalid boot artifacts")?;
+
+    // The runtime healthcheck (sshd -t, nft -c, getent, podman info) was moved
+    // into configure_via_chroot — it needs /usr/bin/qemu-aarch64-static which
+    // configure_via_chroot removes at its end. Running it before that removal
+    // is the only correct order; running it here would fail with
+    //   `bwrap: execvp /usr/bin/qemu-aarch64-static: No such file or directory`.
+
     info!("Rootfs ready: {}", rootfs.display());
     Ok(rootfs)
 }
 
 // ── 1. Install kernel ─────────────────────────────────────────────────────────
 
-fn install_kernel(rootfs: &Path, config: &Config, board: &GenericBoard, kernel: &KernelArtifacts) -> Result<()> {
+fn install_kernel(rootfs: &Path, _config: &Config, board: &GenericBoard, kernel: &KernelArtifacts) -> Result<()> {
     if let Some(ref apk_path) = kernel.apk_path {
         // APK contains vmlinuz + modules + dtbs — extract it directly into rootfs
         run_streaming(
@@ -115,7 +142,7 @@ fn write_extlinux_conf(
     rootfs: &Path,
     config: &Config,
     board: &GenericBoard,
-    kernel: &KernelArtifacts,
+    _kernel: &KernelArtifacts,
 ) -> Result<()> {
     let extlinux_dir = rootfs.join("boot/extlinux");
     std::fs::create_dir_all(&extlinux_dir)?;
@@ -263,13 +290,13 @@ fn configure_system_files(
     // `console=ttyFIQ0` on RK3588 when the FIQ debugger owns the UART and
     // /dev/ttyS2 isn't exposed) get their own getty entry.
     //
-    // Note on the init system: we boot with `init=/sbin/openrc-init` on the kernel
-    // command line (see templates/extlinux.conf.in), so OpenRC is PID 1. It handles
-    // sysinit/boot/default runlevels natively and parses `::respawn:` lines from
-    // /etc/inittab for gettys. The `::sysinit:` and `::wait:` entries shipped by
-    // alpine-baselayout are ignored by openrc-init (it drives those runlevels
-    // itself), which is harmless but means the file stays shared with the busybox
-    // init fallback in case an operator removes the `init=` cmdline.
+    // PID 1 is busybox /sbin/init (Alpine default). It reads this file and runs
+    // `::sysinit:/sbin/openrc sysinit`, `::sysinit:/sbin/openrc boot`,
+    // `::wait:/sbin/openrc default` to drive the OpenRC runlevels. We do NOT
+    // pass `init=` on the kernel cmdline: Alpine's `openrc` package ships
+    // `/sbin/openrc` + `/sbin/openrc-run` only — there is no `/sbin/openrc-init`
+    // binary, and a hardcoded `init=` to a missing path makes the kernel panic
+    // ("Requested init … failed (error -2)") with no fallback.
     let extra_for_getty = board.toml.boot.extra_cmdline.as_deref().unwrap_or("");
     ensure_serial_getty(rootfs, &board.toml.boot.console, extra_for_getty)?;
 
@@ -714,18 +741,17 @@ fn configure_via_chroot(
     const BASELINE: &[&str] = &[
         "alpine-base",
         "openrc",
-        // Both OpenRC-integration packages for busybox. `busybox-initscripts` still
-        // exists on edge but is legacy SysV-style; `busybox-openrc` ships the
-        // OpenRC-native init scripts for the busybox daemons we rely on —
-        // specifically /etc/init.d/syslog (so `rc-update add syslog boot` above
-        // isn't a silent no-op), /etc/init.d/crond, /etc/init.d/klogd. Installing
-        // both is harmless (apk resolves the overlap via `replaces=`); installing
-        // only the legacy one leaves `rc-update add syslog` pointing at nothing
-        // and the board boots with no syslog, which breaks any downstream debug
-        // story that relies on /var/log/messages. Listing both also insulates us
-        // from an edge rename — whichever survives the next Alpine packaging
-        // reshuffle still provides the init scripts.
-        "busybox-initscripts",
+        // OpenRC-native init scripts for busybox daemons (syslog, crond, klogd).
+        // Without this, `rc-update add syslog boot` silently no-ops, the board
+        // boots with no syslog, and /var/log/messages stays empty — every later
+        // debug story that asks "what does dmesg/syslog say" hits a wall.
+        //
+        // We previously also listed `busybox-initscripts` as a fallback during a
+        // packaging-rename window. Edge has since removed that legacy SysV-style
+        // package outright (`apk add busybox-initscripts` errors with
+        // "no such package"), aborting the whole rootfs build before any of the
+        // boot-critical baseline lands. The OpenRC-native package is the only
+        // one that exists on current edge; carry just that name.
         "busybox-openrc",
         "mkinitfs",
         "util-linux",
@@ -747,6 +773,17 @@ fn configure_via_chroot(
         // indented address/netmask/gateway) is the ifupdown-ng dialect; classic
         // ifupdown would parse it but log warnings for unknown keywords.
         "ifupdown-ng",
+        // wireless-regdb — ships /lib/firmware/regulatory.db. cfg80211 is built into
+        // the kernel for IPv6/socket plumbing reasons (PACKET, INET, etc. transitively
+        // pull cfg80211 on some defconfigs) and at boot it asks the kernel firmware
+        // loader to read regulatory.db. Without the file the boot log gets two
+        // benign-but-loud lines per boot:
+        //   `platform regulatory.0: Direct firmware load for regulatory.db failed with error -2`
+        //   `cfg80211: failed to load regulatory.db`
+        // The package is ~12 KiB and removes the noise — and means a USB WiFi dongle
+        // plugged in post-deploy gets a valid regdomain on first scan instead of
+        // `regulatory_set_wiphy_regd_sync()` failing silently.
+        "wireless-regdb",
     ];
     let mut all: Vec<String> = BASELINE.iter().map(|s| s.to_string()).collect();
     all.extend(config.packages.all_packages());
@@ -836,6 +873,110 @@ fn configure_via_chroot(
     // by any later step. Without this ordering, the minirootfs empty-password
     // default for root re-appears on the serial console.
     lock_root_account(rootfs)?;
+
+    // /etc/subuid + /etc/subgid for podman rootless. Without these files,
+    // `podman run` as the admin user fails immediately with
+    //   `cannot find UID/GID for user admin: No subuid ranges found for user
+    //    "admin" in /etc/subuid`
+    // — and Alpine's adduser (when adduser is used; we open-code user creation)
+    // does NOT auto-populate them. Allocate one range per user, 65536 IDs each,
+    // starting at 100000 — the de-facto standard from systemd/Debian/Fedora so
+    // ID-mapped volumes are interoperable across distros.
+    //
+    // Only emit when podman or its companion packages are in the install set.
+    // On a non-container image these files are unused but harmless; on an image
+    // that DOES want podman they're load-bearing. shadow-uidmap is the package
+    // that provides /usr/bin/newuidmap and /usr/bin/newgidmap (the setuid
+    // helpers podman invokes); add it defensively when podman is detected.
+    let wants_podman = all.iter().any(|p|
+        p == "podman" || p == "fuse-overlayfs" || p == "slirp4netns" || p == "crun"
+    );
+    if wants_podman {
+        if !all.iter().any(|p| p == "shadow-uidmap") {
+            run_in_chroot(rootfs, "apk add --no-cache shadow-uidmap").ok();
+        }
+        let users_for_subid: Vec<String> = vec![user.name.clone()];
+        let (subuid, subgid) = crate::hardening::generate_subuid_subgid(&users_for_subid);
+        write_file(rootfs, "etc/subuid", &subuid)?;
+        write_file(rootfs, "etc/subgid", &subgid)?;
+    }
+
+    // Sysctl hardening — kernel.dmesg_restrict / kptr_restrict (kernel address
+    // leak prevention), rp_filter, ICMP redirect blocking, syncookies, ASLR.
+    // Each tunable is a one-line write to /proc/sys/* applied at boot by the
+    // openrc `sysctl` service (already in BASELINE_BOOT). Without this file,
+    // /etc/sysctl.conf is whatever Alpine ships (mostly empty), which leaves
+    // kernel pointers readable from any user shell — fingerprintable for
+    // local privilege-escalation chains. Splitting into 99-…-security.conf
+    // means the operator's drop-ins (90-…-custom.conf etc.) sort BEFORE ours
+    // and we win on conflicts; reverse that with a lower number if you want
+    // operator overrides to win.
+    let sysctl_sec = crate::hardening::generate_sysctl_security(
+        &crate::hardening::SysctlConfig::default(),
+    );
+    write_file(rootfs, "etc/sysctl.d/99-sbc-builder-security.conf", &sysctl_sec)?;
+
+    // Container sysctls — only when podman is actually in the install set.
+    // ip_forward + max_user_namespaces + inotify limits are needed for any
+    // non-trivial container workload (network bridge, multiple containers,
+    // file-watching apps). Emitting them on a non-container image would
+    // expose the box to a forwarding-by-default footgun, so keep gated.
+    if wants_podman {
+        write_file(
+            rootfs,
+            "etc/sysctl.d/99-sbc-builder-containers.conf",
+            crate::hardening::generate_sysctl_containers(),
+        )?;
+    }
+
+    // /etc/login.defs — Alpine ships a permissive default (UMASK 022, no PASS_*
+    // expiry). Replace with hardened values: UMASK 027 means new files are not
+    // group/other-readable by default (mitigates accidental homedir leaks);
+    // PASS_MAX_DAYS=90 forces password rotation on long-lived deployments.
+    write_file(rootfs, "etc/login.defs", crate::hardening::generate_login_defs())?;
+
+    // /etc/issue — legal banner shown by getty above the login prompt. Some
+    // jurisdictions (US CFAA case law, UK Computer Misuse Act prosecutions)
+    // require a banner asserting "authorized use only" for unauthorized-access
+    // charges to stick. Cheap to ship; harmless when not needed.
+    write_file(
+        rootfs,
+        "etc/issue",
+        &crate::hardening::generate_issue(&config.image.hostname, board.display_name()),
+    )?;
+
+    // Default-deny nftables firewall, with SSH (port 22) carved open and ICMP
+    // permitted by default. Operators add ports via FirewallConfig later when
+    // [security.firewall] is wired into config.toml; the default here is the
+    // tightest setting that still lets the user log in.
+    //
+    // We write the ruleset BUT only enable the OpenRC service if the user
+    // actually installed `nftables`. /etc/init.d/nftables is owned by the
+    // nftables package; rc-update against a missing init script silently
+    // no-ops, but emitting the rules file with no service to load it is
+    // useless noise in /etc.
+    let wants_nftables = all.iter().any(|p| p == "nftables");
+    if wants_nftables {
+        let nft = crate::hardening::generate_nftables(
+            &crate::hardening::FirewallConfig::default(),
+        );
+        write_file(rootfs, "etc/nftables.nft", &nft)?;
+        // /etc/conf.d/nftables points the init script at our ruleset. Alpine's
+        // nftables package ships /etc/conf.d/nftables with NFTABLES_CONF set
+        // to /etc/nftables.nft already, but pin it defensively in case the
+        // package's default changes between Alpine versions.
+        write_file(
+            rootfs,
+            "etc/conf.d/nftables",
+            "# Generated by alpine-sbc-builder\nNFTABLES_CONF=\"/etc/nftables.nft\"\n",
+        )?;
+        // Add to `boot` runlevel so the firewall is loaded BEFORE sshd starts
+        // in `default`. If we used `default`, there is a window between
+        // localmount finishing and nftables loading where the box is on the
+        // network with no filter — a real attacker on a hostile LAN could land
+        // a connection in that gap. Boot-runlevel ordering closes the gap.
+        run_in_chroot(rootfs, "rc-update add nftables boot").ok();
+    }
 
     // Privilege escalation config
     if use_doas {
@@ -932,6 +1073,70 @@ fn configure_via_chroot(
         run_in_chroot(rootfs, &format!("rc-update add '{}' default", svc)).ok();
     }
 
+    // Hardened sshd_config baseline. Alpine's openssh package installs a config
+    // with `PermitRootLogin prohibit-password` (OK), `PasswordAuthentication yes`
+    // (FOOTGUN — root locked, but admin user with weak/leaked password is open
+    // to brute force), `ClientAliveInterval 0` (sessions hang forever after a
+    // network glitch), and `Subsystem sftp /usr/lib/ssh/sftp-server` (fine).
+    //
+    // Replace with a config that:
+    //   - PermitRootLogin no — even prohibit-password leaks the fact that root
+    //     exists; explicit `no` rejects all auth methods for root, makes the
+    //     attacker's enumeration noisier.
+    //   - PasswordAuthentication conditional: if the operator configured at
+    //     least one ssh_key for the admin user, disable passwords entirely;
+    //     keys-only is the standard hardening. Otherwise leave passwords on so
+    //     the user can still log in.
+    //   - ClientAliveInterval 60 + ClientAliveCountMax 3 — kill stuck sessions
+    //     after 3 minutes of silence (NAT idle timeout, dead Wi-Fi link, etc.).
+    //   - X11Forwarding no, AllowTcpForwarding no, PermitTunnel no — server
+    //     image, no GUI use, attack-surface reduction.
+    //   - LoginGraceTime 30 — default 120 s lets a slow auth pipeline absorb a
+    //     credential-spray; 30 s is enough for a real human + key.
+    //   - MaxAuthTries 3 — default 6, three attempts is enough.
+    //
+    // We re-write the file AFTER `apk add openssh` so the package's stock file
+    // exists first, then we overwrite. Re-applied here in case any later apk
+    // operation in this run touches the file (none today, defensive).
+    let admin_has_key = config
+        .effective_user()
+        .map(|u| !u.ssh_keys.is_empty())
+        .unwrap_or(false);
+    let pwd_auth = if admin_has_key { "no" } else { "yes" };
+    let sshd_cfg = format!(
+        "# alpine2sbc hardened sshd baseline. Edit at your own risk.\n\
+         Port 22\n\
+         AddressFamily any\n\
+         ListenAddress 0.0.0.0\n\
+         ListenAddress ::\n\
+         \n\
+         PermitRootLogin no\n\
+         MaxAuthTries 3\n\
+         LoginGraceTime 30\n\
+         PasswordAuthentication {pwd}\n\
+         PermitEmptyPasswords no\n\
+         ChallengeResponseAuthentication no\n\
+         KbdInteractiveAuthentication no\n\
+         UsePAM yes\n\
+         \n\
+         PubkeyAuthentication yes\n\
+         AuthorizedKeysFile .ssh/authorized_keys\n\
+         \n\
+         AllowTcpForwarding no\n\
+         X11Forwarding no\n\
+         PermitTunnel no\n\
+         GatewayPorts no\n\
+         \n\
+         ClientAliveInterval 60\n\
+         ClientAliveCountMax 3\n\
+         \n\
+         PrintMotd no\n\
+         AcceptEnv LANG LC_*\n\
+         Subsystem sftp /usr/lib/ssh/sftp-server\n",
+        pwd = pwd_auth,
+    );
+    write_file(rootfs, "etc/ssh/sshd_config", &sshd_cfg)?;
+
     // Auto-enable NTP if the operator installed a time-sync daemon. Without
     // a running NTP client the board's clock drifts freely from the last RTC
     // read — SBC RTCs (HYM8563 on this board) are cheap ±30 s/month parts,
@@ -974,18 +1179,44 @@ fn configure_via_chroot(
     // when flashed to a larger medium and eventually fills up.
     install_firstboot(rootfs)?;
 
+    // Boot log persistence: every boot, snapshot dmesg into /boot/log/ and drain
+    // any pstore panic dumps left over from the previous boot. Board-agnostic;
+    // the only requirement is /boot being a normal mountpoint, which all images
+    // built by this tool guarantee.
+    crate::bootlog::install(rootfs)?;
+
     // mkinitfs features — Alpine default is "ata base ide scsi usb virtio ext4" which
     // omits mmc/nvme/rockchip drivers. On SBC rootfs on SD/eMMC/NVMe the kernel then
     // never finds the root device and rootwait hangs forever. Force a features= line
     // that covers all common SBC storage paths before generating the initramfs.
     let mkinitfs_conf_dir = rootfs.join("etc/mkinitfs");
     std::fs::create_dir_all(&mkinitfs_conf_dir)?;
+    let features_d = mkinitfs_conf_dir.join("features.d");
+    std::fs::create_dir_all(&features_d)?;
+    // `rockchip-pcie` feature — pulls the Rockchip PCIe controller + PHY modules so
+    // an NVMe-rooted image still works after we switched these drivers to =m in
+    // rk3588-server.config (the =y form spammed `PCIe Link Fail, LTSSM is 0x0` on
+    // every SD-only boot whose M.2 slot was empty). Globs cover both the .ko and
+    // any compressed `.ko.gz` / `.ko.zst` mkinitfs may encounter on different
+    // Alpine releases.
+    std::fs::write(
+        features_d.join("rockchip-pcie.modules"),
+        "kernel/drivers/pci/controller/dwc/pcie-dw-rockchip.ko*\n\
+         kernel/drivers/pci/controller/pcie-rockchip-host.ko*\n\
+         kernel/drivers/pci/controller/pcie-rockchip.ko*\n\
+         kernel/drivers/phy/rockchip/phy-rockchip-pcie.ko*\n\
+         kernel/drivers/phy/rockchip/phy-rockchip-snps-pcie3.ko*\n\
+         kernel/drivers/phy/rockchip/phy-rockchip-naneng-combphy.ko*\n",
+    )
+    .context("write /etc/mkinitfs/features.d/rockchip-pcie.modules")?;
     // `ata` covers PCIe SATA bridges (some RK3588 boards expose SATA via PCIe) and the
     // JMicron-based USB-to-SATA adapters used when booting from an external disk.
     // `virtio` lets the same image boot in QEMU for smoke-testing without a rebuild.
+    // `rockchip-pcie` (defined just above) is what makes NVMe boot work now that the
+    // PCIe host drivers are =m instead of =y.
     std::fs::write(
         mkinitfs_conf_dir.join("mkinitfs.conf"),
-        "features=\"base ata mmc nvme usb scsi virtio ext4 squashfs keymap kms\"\n",
+        "features=\"base ata mmc nvme usb scsi virtio ext4 squashfs keymap kms rockchip-pcie\"\n",
     )
     .context("write /etc/mkinitfs/mkinitfs.conf")?;
 
@@ -1031,12 +1262,83 @@ fn configure_via_chroot(
         std::fs::remove_file(&seed).ok();
     }
 
+    // Runtime health check — runs IN the chroot via run_in_chroot, which needs
+    // /usr/bin/qemu-aarch64-static. The qemu binary is removed below; do the
+    // health check first.
+    //
+    // The script runs `sshd -t`, `nft -c`, `getent`, kernel-module probes,
+    // `podman info` as the admin user. Output is captured via a file-drop
+    // (run_in_chroot doesn't return stdout) into /tmp/healthcheck.out, then
+    // parsed on the host side.
+    run_healthcheck(rootfs, config, kernel)?;
+
     // Remove qemu-aarch64-static from final rootfs
     let qemu_path = rootfs.join("usr/bin/qemu-aarch64-static");
     if qemu_path.exists() {
         std::fs::remove_file(&qemu_path).ok();
     }
 
+    Ok(())
+}
+
+/// Run the runtime healthcheck inside the chroot. See the call site for the
+/// "why qemu-aarch64-static must still be installed" rationale.
+fn run_healthcheck(
+    rootfs: &Path,
+    config: &Config,
+    kernel: &KernelArtifacts,
+) -> Result<()> {
+    let users_for_check: Vec<String> = config
+        .effective_user()
+        .map(|u| vec![u.name.clone()])
+        .unwrap_or_default();
+    let users_with_keys: Vec<String> = config
+        .effective_user()
+        .filter(|u| !u.ssh_keys.is_empty())
+        .map(|u| vec![u.name.clone()])
+        .unwrap_or_default();
+    let podman_primary = config.effective_user()
+        .filter(|_| {
+            config.packages.all_packages().iter().any(|p|
+                p == "podman" || p == "fuse-overlayfs" || p == "slirp4netns" || p == "crun"
+            )
+        })
+        .map(|u| u.name.clone());
+    let hc_input = crate::healthcheck::HealthCheckInput {
+        check_ssh: true,
+        check_doas: config.sudo.use_doas,
+        check_nftables: config.packages.all_packages().iter().any(|p| p == "nftables"),
+        expected_services: &[],
+        users: &users_for_check,
+        users_with_ssh_keys: &users_with_keys,
+        kernel_version: Some(kernel.version.clone()),
+        podman_primary_user: podman_primary,
+    };
+    let hc_script = crate::healthcheck::build_health_check_script(&hc_input);
+    let hc_script_host = rootfs.join("tmp/healthcheck.sh");
+    std::fs::create_dir_all(rootfs.join("tmp"))?;
+    std::fs::write(&hc_script_host, hc_script)
+        .with_context(|| format!("write {}", hc_script_host.display()))?;
+    let hc_out_host = rootfs.join("tmp/healthcheck.out");
+    crate::chroot::run_in_chroot(
+        rootfs,
+        "sh /tmp/healthcheck.sh > /tmp/healthcheck.out 2>&1 || true",
+    )
+    .context("healthcheck script execution failed")?;
+    let output = std::fs::read_to_string(&hc_out_host).unwrap_or_default();
+    let report = crate::healthcheck::parse_health_output(&output);
+    for w in &report.warnings {
+        log::warn!("[healthcheck] {}", w);
+    }
+    if report.has_errors() {
+        anyhow::bail!(
+            "Rootfs healthcheck failed with {} error(s):\n{}",
+            report.errors.len(),
+            report.errors.iter().map(|e| format!("  - {}", e)).collect::<Vec<_>>().join("\n")
+        );
+    }
+    let _ = std::fs::remove_file(&hc_script_host);
+    let _ = std::fs::remove_file(&hc_out_host);
     Ok(())
 }
 
@@ -1067,13 +1369,23 @@ fn install_firstboot(rootfs: &Path) -> Result<()> {
 
     // Enable in default runlevel via symlink — rc-update needs OpenRC at runtime,
     // but symlinks match what rc-update would create and work pre-boot.
+    //
+    // Use symlink_metadata, NOT exists(), to detect a stale link: Path::exists()
+    // dereferences symlinks and returns false when the target (`/etc/init.d/firstboot`)
+    // doesn't exist on the *host* filesystem — which is always true at build time
+    // since the path only resolves on the booted target. A leftover broken symlink
+    // would then sneak past `!link.exists()`, the subsequent `symlink()` would fail
+    // with EEXIST, and firstboot would never run. Remove first, recreate, and the
+    // service is guaranteed to land in the default runlevel regardless of prior state.
     let runlevel_dir = rootfs.join("etc/runlevels/default");
     std::fs::create_dir_all(&runlevel_dir)?;
     let link = runlevel_dir.join("firstboot");
-    if !link.exists() {
-        std::os::unix::fs::symlink("/etc/init.d/firstboot", &link)
-            .with_context(|| format!("symlink {}", link.display()))?;
+    if link.symlink_metadata().is_ok() {
+        std::fs::remove_file(&link)
+            .with_context(|| format!("remove stale symlink {}", link.display()))?;
     }
+    std::os::unix::fs::symlink("/etc/init.d/firstboot", &link)
+        .with_context(|| format!("symlink {}", link.display()))?;
     Ok(())
 }
 
