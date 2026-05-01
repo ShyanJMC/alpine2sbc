@@ -14,6 +14,7 @@ impl VerifyReport {
     fn new() -> Self { VerifyReport { errors: vec![], warnings: vec![] } }
     fn error(&mut self, msg: impl Into<String>) { self.errors.push(msg.into()); }
     fn warn(&mut self, msg: impl Into<String>) { self.warnings.push(msg.into()); }
+    #[allow(dead_code)]
     pub fn is_ok(&self) -> bool { self.errors.is_empty() }
 
     pub fn emit(&self) {
@@ -116,12 +117,22 @@ fn verify_extlinux_paths(extlinux: &Path, rootfs: &Path, r: &mut VerifyReport) {
         Ok(c) => c,
         Err(_) => { r.error("Cannot read extlinux.conf"); return; }
     };
+    // KERNEL/INITRD/FDT paths in extlinux.conf are absolute from the FAT
+    // partition root, which on the staging tree corresponds to `rootfs/boot/`
+    // (the directory whose contents get mcopy'd into the FAT image — see
+    // populate_boot_partition in src/image.rs). Resolving against `rootfs/`
+    // directly would look at `rootfs/vmlinuz-…` and `rootfs/dtbs/…` — paths
+    // that DO NOT exist in the staging tree — so every extlinux line would
+    // report a missing-file error and abort the build before image assembly.
+    // Indented LABEL bodies emitted by write_extlinux_conf get matched after
+    // trim() too.
+    let boot = rootfs.join("boot");
     for line in content.lines() {
         let t = line.trim();
         for prefix in &["KERNEL ", "INITRD ", "FDT "] {
             if let Some(path_str) = t.strip_prefix(prefix) {
                 let p = path_str.trim().trim_start_matches('/');
-                if !rootfs.join(p).exists() {
+                if !boot.join(p).exists() {
                     r.error(format!("extlinux.conf references missing file: /{}", p));
                 }
             }
@@ -174,23 +185,45 @@ fn read_bytes(path: &Path, n: usize) -> Result<Vec<u8>> {
 
 pub fn verify_image(
     image_path: &Path,
-    board_name: &str,
+    _board_name: &str,
     uboot_offset_kib: u64,
     expected_size_mib: u32,
     soc_family: &str,
+    parts: &crate::board::PartitionsConfig,
 ) -> Result<VerifyReport> {
     info!("Verifying image structure (structural layer)…");
     let mut r = VerifyReport::new();
 
-    // Image size
+    // Image size — strict.
     let actual_size = std::fs::metadata(image_path)
         .map(|m| m.len())
         .unwrap_or(0);
     let expected_bytes = expected_size_mib as u64 * 1024 * 1024;
     if actual_size < expected_bytes {
         r.error(format!(
-            "Image truncated: expected {} bytes, got {}",
-            expected_bytes, actual_size
+            "Image truncated: expected {} bytes ({} MiB), got {} bytes (short by {} bytes)",
+            expected_bytes, expected_size_mib,
+            actual_size,
+            expected_bytes.saturating_sub(actual_size)
+        ));
+    }
+    // Partition end must fit within image. Catches a config-time mistake where
+    // sum(partition.size_mib) > image_size_mib — sfdisk would silently round
+    // the last partition or fail "outside specified range" with a non-actionable
+    // error. This check fires first with the exact overrun in MiB.
+    let sec_size: u64 = 512;
+    let mut last_end_sectors: u64 = parts.first_lba();
+    for p in &parts.parts {
+        if p.size_mib == 0 { break; }
+        last_end_sectors += p.size_mib * 1024 * 1024 / sec_size;
+    }
+    let last_end_bytes = last_end_sectors * sec_size;
+    if last_end_bytes > expected_bytes {
+        r.error(format!(
+            "Partition table overruns image: last partition ends at byte {} ({} MiB), \
+             image is {} bytes ({} MiB). Increase image_size_mib or shrink partitions.",
+            last_end_bytes, last_end_bytes / (1024 * 1024),
+            expected_bytes, expected_size_mib,
         ));
     }
 
@@ -209,9 +242,24 @@ pub fn verify_image(
     // U-Boot magic at offset
     let uboot_offset_bytes = uboot_offset_kib * 1024;
     if let Ok(bytes) = read_bytes_at(image_path, uboot_offset_bytes, 4) {
+        // board.toml ships `soc = "rk3588"` (or rk3399, rk3568, …), not the literal
+        // string "rockchip" — the previous match arm tested `starts_with("rockchip")`
+        // and silently skipped the magic check on every Rockchip board, so a
+        // truncated idbloader.img (the canonical first-boot failure) sailed past
+        // verification. Match both the family prefix `rk` and the explicit
+        // "rockchip" alias so callers can pass either.
+        //
+        // Magic strings actually emitted by Rockchip's mkimage / U-Boot tools.fit:
+        //   RKSD — SD card boot loader (legacy / rk3399 era)
+        //   RKBO — eMMC boot loader (rk33xx)
+        //   RKNS — Naneng-PHY series (rk3568, rk3588, rk3576) — what U-Boot v2024.10
+        //          puts in idbloader.img for RK3588. The previous list rejected this
+        //          and produced a false-positive "No valid U-Boot magic" error on
+        //          every successful rk3588 build.
+        //   RK35 — alternate header on some flash images
         let magic_ok = match soc_family {
-            s if s.starts_with("rockchip") => {
-                bytes == b"RKSD" || bytes == b"RKBO"
+            s if s.starts_with("rk") || s.starts_with("rockchip") => {
+                bytes == b"RKSD" || bytes == b"RKBO" || bytes == b"RKNS" || bytes == b"RK35"
             }
             _ => true, // unknown SoC — skip magic check
         };
@@ -223,50 +271,90 @@ pub fn verify_image(
         }
     }
 
-    // FAT signature on boot partition (first partition, after GPT header at 1 MiB by default)
-    // Check BPB signature at bytes 510-511 of the partition
-    let boot_part_offset = 32 * 1024 * 1024u64; // 32 MiB default first partition start
-    if let Ok(bytes) = read_bytes_at(image_path, boot_part_offset + 510, 2) {
-        if bytes != [0x55, 0xaa] {
-            r.warn("Boot partition may not have valid FAT signature (0x55AA)");
-        }
+    // FAT + ext4 magic checks must use the actual partition offsets from
+    // board.toml, not a hardcoded "32 MiB / 128 MiB" guess. The original
+    // values matched no real layout we ship: rk3588 boards default to a
+    // 16 MiB first-partition LBA with a 256 MiB /boot, so the FAT signature
+    // check landed inside the U-Boot itb blob (always !=0x55AA → spurious
+    // warn) and the ext4 magic check landed somewhere in the middle of the
+    // /boot FAT (also missed → spurious warn). Worse, e2fsck ran against
+    // an offset that never contained an ext4 superblock; on a real corrupted
+    // rootfs the tool either errored "no valid superblock" (overwriting the
+    // signal that mattered) or, if the offset happened to land on stale
+    // ext4 metadata from a prior build, reported "clean" against garbage
+    // and let a broken image pass verification. Compute offsets from the
+    // partition layout we just wrote.
+    //
+    // STRICT mode: a missing magic is a HARD error, not a warning. A bad
+    // magic byte = unbootable image; the build silently passing was the
+    // worst of all worlds — green CI, bricked board on first flash.
+    let sector_size: u64 = 512;
+    let boot_part_offset = parts
+        .parts
+        .iter()
+        .find(|p| p.mountpoint == "/boot")
+        .map(|_| parts.first_lba() * sector_size)
+        .unwrap_or(parts.first_lba() * sector_size);
+    match read_bytes_at(image_path, boot_part_offset + 510, 2) {
+        Ok(bytes) if bytes == [0x55, 0xaa] => {}
+        Ok(bytes) => r.error(format!(
+            "Boot partition FAT signature missing at byte offset 0x{:x} ({} dec) — \
+             expected 0x55AA, got {:02x?}. Image will not boot.",
+            boot_part_offset + 510,
+            boot_part_offset + 510,
+            bytes,
+        )),
+        Err(e) => r.error(format!(
+            "Cannot read boot partition signature at byte offset 0x{:x}: {}",
+            boot_part_offset + 510, e
+        )),
     }
 
-    // ext4 superblock magic on rootfs partition
-    // rootfs is after boot (128 MiB) + first partition start (32 MiB)
-    let rootfs_offset = boot_part_offset + 128 * 1024 * 1024;
-    // ext4 superblock is at 1024 bytes into the partition, magic at offset 56
-    if let Ok(bytes) = read_bytes_at(image_path, rootfs_offset + 1024 + 56, 2) {
-        if bytes != [0x53, 0xef] {
-            r.warn("Rootfs partition may not have valid ext4 superblock magic (0x53EF)");
+    // Rootfs offset = first_lba + sum of all preceding fixed partitions.
+    let mut rootfs_offset_sectors: Option<u64> = None;
+    let mut acc: u64 = parts.first_lba();
+    for p in &parts.parts {
+        if p.mountpoint == "/" {
+            rootfs_offset_sectors = Some(acc);
+            break;
         }
+        if p.size_mib == 0 {
+            // fill partition before /  → can't compute offset; bail without warn
+            break;
+        }
+        acc += p.size_mib * 1024 * 1024 / sector_size;
     }
 
-    // e2fsck on rootfs partition
-    let rootfs_offset_sectors = rootfs_offset / 512;
-    let e2fsck_result = crate::cmd::run(
-        "e2fsck",
-        &[
-            "-n", "-f",
-            &format!("-E"),
-            &format!("offset={}", rootfs_offset),
-            image_path.to_str().unwrap_or(""),
-        ],
-        None,
-    );
-    match e2fsck_result {
-        Ok(_) => {}
-        Err(e) => {
-            // e2fsck returns 1 for correctable errors, 0 for clean
-            let msg = e.to_string();
-            if msg.contains("clean") {
-                // clean despite non-zero exit — OK
-            } else {
-                r.warn(format!("e2fsck reported issues on rootfs partition: {}", msg));
-            }
+    if let Some(rfs_sec) = rootfs_offset_sectors {
+        let rootfs_offset = rfs_sec * sector_size;
+        let sb_offset = rootfs_offset + 1024 + 56;
+        match read_bytes_at(image_path, sb_offset, 2) {
+            Ok(bytes) if bytes == [0x53, 0xef] => {}
+            Ok(bytes) => r.error(format!(
+                "Rootfs ext4 superblock magic missing at byte offset 0x{:x} ({} dec) — \
+                 expected 0x53EF, got {:02x?}. Rootfs partition is corrupt or unwritten.",
+                sb_offset, sb_offset, bytes,
+            )),
+            Err(e) => r.error(format!(
+                "Cannot read rootfs superblock at byte offset 0x{:x}: {}",
+                sb_offset, e
+            )),
         }
+        // No e2fsck call here. `e2fsck -E offset=BYTES` looks plausible from the
+        // mke2fs / tune2fs interface but `offset` is NOT one of e2fsck's documented
+        // extended options (the valid set is ea_ver/fragcheck/journal_only/discard/
+        // nodiscard/optimize_extents/no_optimize_extents/inode_count_fullmap/
+        // no_inode_count_fullmap/readahead_kb/bmap2extent/unshare_blocks/fixes_only/
+        // check_encoding). Calling it produced "Opción extendida desconocida: offset"
+        // and a non-zero exit, which the prior code interpreted as "rootfs has
+        // issues" — false positive on every build. Targeting an offset properly
+        // would need `losetup -o OFFSET` (root) or `mount -o loop,offset=` (root),
+        // both incompatible with the rootless design. The ext4 superblock magic
+        // check above (right offset, right bytes) catches the failure mode that
+        // matters: dd truncation. Anything subtler than that needs a real fsck on
+        // the flashed device.
+        let _ = rootfs_offset; // suppress unused-variable lint
     }
-    let _ = rootfs_offset_sectors; // suppress unused warning
 
     Ok(r)
 }

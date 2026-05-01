@@ -28,6 +28,7 @@ pub fn create_image(
     info!("[6/7] IMAGE — creating {}MiB image: {}", size_mib, img_path.display());
 
     // 1. Create sparse image file
+    crate::guard::bail_if_aborted()?;
     let size_arg = format!("{}M", size_mib);
     let img_str = img_path.to_str().context("Non-UTF8 image path")?;
     run("truncate", &["-s", size_arg.as_str(), img_str], None).context("truncate failed")?;
@@ -66,8 +67,27 @@ pub fn create_image(
     // 5. Write U-Boot blobs
     board.write_bootloader(&img_path, uboot_blobs).context("Failed to write bootloader")?;
 
+    // 5b. Verify the raw image is structurally sound before we burn 30+ s of
+    // xz -9 -T0 on it. Catches: silent dd truncation, GPT corruption, missing
+    // U-Boot magic at expected offset (idbloader truncated by a partial
+    // build), broken FAT BPB on /boot, ext4 superblock missing on /. All
+    // failure classes that produce a green-build-then-bricked-board outcome.
+    let uboot_offset_kib = parts.uboot_offset_kib.unwrap_or(32);
+    crate::verify::verify_image(
+        &img_path,
+        board.name(),
+        uboot_offset_kib,
+        size_mib,
+        board.soc(),
+        &parts,
+    )
+    .context("raw image structural verification failed")?
+    .into_result()
+    .context("raw image has corrupt partition table or boot blobs")?;
+
     // 6. Compress
     info!("Compressing image with xz…");
+    crate::guard::bail_if_aborted()?;
     run("xz", &["-9", "-T0", "-k", "-f", img_str], None).context("xz compression failed")?;
     let xz_path = PathBuf::from(format!("{}.xz", img_path.display()));
 
@@ -77,6 +97,93 @@ pub fn create_image(
     let sha_path = PathBuf::from(format!("{}.sha256", xz_path.display()));
     std::fs::write(&sha_path, format!("{}  {}\n", sha, xz_name))
         .context("Failed to write .sha256 file")?;
+
+    // 8. Build report — minimal Markdown alongside the image. Captures what
+    // the operator needs to publish or audit a build without scrolling through
+    // the build log: board, image size, SHA-256, partition layout, kernel
+    // cmdline, package set. We don't go through docgen.rs's BuildDocInput
+    // (which depends on the unwired BuildLock infrastructure) — emit a hand-
+    // rolled summary so the output ships today, not after state.rs lands.
+    let report_path = PathBuf::from(format!("{}.md", xz_path.display()));
+    let parts_table: String = parts
+        .parts
+        .iter()
+        .map(|p| {
+            format!(
+                "| `{}` | {} | {} | {} MiB | `{}` |\n",
+                p.label, p.mountpoint, p.filesystem,
+                if p.size_mib == 0 { "fill".to_string() } else { p.size_mib.to_string() },
+                p.part_type,
+            )
+        })
+        .collect();
+    let report = format!(
+        "# {board} image\n\
+         \n\
+         **File**: `{file}`  \n\
+         **SHA-256**: `{sha}`  \n\
+         **Size**: {mib} MiB (uncompressed)  \n\
+         **SoC**: `{soc}` ({arch})  \n\
+         **Hostname**: `{hn}`  \n\
+         **Timezone**: `{tz}`  \n\
+         **Alpine**: `{alpine}`  \n\
+         \n\
+         ## Boot\n\n\
+         - **Loader**: `{loader}`\n\
+         - **Console**: `{console}`\n\
+         - **Extra cmdline**: `{extra}`\n\
+         - **Root partition label**: `{root_label}`\n\
+         \n\
+         ## Partition layout\n\n\
+         | Label | Mountpoint | Filesystem | Size | Type GUID/alias |\n\
+         |---|---|---|---|---|\n\
+         {parts}\
+         \n\
+         ## Flash\n\n\
+         ```sh\n\
+         xzcat {file} | sudo dd of=/dev/sdX bs=4M status=progress conv=fsync\n\
+         sudo sync\n\
+         ```\n\
+         \n\
+         Verify the SHA-256 against `{file}.sha256` before flashing.\n",
+        board = board.display_name(),
+        file = xz_name,
+        sha = sha,
+        mib = size_mib,
+        soc = board.soc(),
+        arch = board.toml.board.arch,
+        hn = config.image.hostname,
+        tz = config.image.timezone,
+        alpine = config.image.alpine_version,
+        loader = board.toml.boot.loader,
+        console = board.toml.boot.console,
+        extra = board.toml.boot.extra_cmdline.as_deref().unwrap_or(""),
+        root_label = board.toml.boot.root_part_label,
+        parts = parts_table,
+    );
+    std::fs::write(&report_path, report)
+        .with_context(|| format!("Cannot write build report: {}", report_path.display()))?;
+    info!("Build report: {}", report_path.display());
+
+    // 9. Optionally sign the compressed image with minisign. Operator opts in
+    // by either:
+    //   - placing a key at ~/.config/alpine-sbc-builder/minisign.key (default
+    //     location consulted by signing::SigningConfig::resolve_key_path), OR
+    //   - exporting SBC_SIGNING_KEY=/path/to/key.
+    // If neither is set the function logs a warning and returns Ok(None) — no
+    // signing, build still succeeds. Password lives in env SBC_SIGNING_PASSWORD
+    // (consumed via the Secret<T> wrapper so it never reaches Debug logs).
+    // Skipping signing on absence (rather than failing) lets dev builds run
+    // without ceremony; release builds set the env vars in CI.
+    let signing_cfg = crate::signing::SigningConfig::default();
+    let trusted_comment = crate::signing::build_trusted_comment(
+        board.name(),
+        None, // variant — unwired today
+        None, // kernel version — not threaded through create_image yet
+    );
+    if let Err(e) = crate::signing::sign_image(&xz_path, &signing_cfg, &trusted_comment, false) {
+        log::warn!("Image signing skipped due to error: {}", e);
+    }
 
     info!("Image complete: {}", xz_path.display());
     info!("SHA-256: {}", sha);
@@ -201,42 +308,93 @@ fn populate_boot_partition(
     )
     .context("mkfs.vfat failed")?;
 
-    if boot_src.exists() {
-        // Copy top-level files only (vmlinuz-*, initramfs-*, etc.) — skip subdirs
-        for entry in std::fs::read_dir(&boot_src).context("read boot dir")? {
-            let entry = entry?;
-            if entry.file_type()?.is_file() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                let src_str = entry.path().to_str().context("Non-UTF8 boot file")?.to_string();
-                let dest = format!("::{}", name);
-                run("mcopy", &["-i", boot_img_str, src_str.as_str(), dest.as_str()], None)
-                    .with_context(|| format!("mcopy failed for boot/{}", name))?;
-            }
-        }
+    // Hard-fail when /boot in the staging rootfs is missing or empty. Prior to this
+    // check populate_boot_partition silently produced a populated-only-with-DTB FAT
+    // image: U-Boot loaded extlinux.conf successfully, then refused to boot the LABEL
+    // with "no kernel" because vmlinuz-<board> wasn't on the partition. The build
+    // reported success, the flashed board sat at the U-Boot prompt. Convert the
+    // silent gap into an explicit pre-flight: vmlinuz, initramfs, and the
+    // extlinux.conf path that U-Boot's pxe_utils consults must all exist on the host
+    // staging tree before mcopy runs.
+    if !boot_src.exists() {
+        bail!(
+            "Rootfs has no /boot directory at {} — image cannot boot. \
+             Check that install_kernel and mkinitfs both ran successfully.",
+            boot_src.display()
+        );
+    }
+    let vmlinuz_src = boot_src.join(format!("vmlinuz-{}", board.name()));
+    if !vmlinuz_src.exists() {
+        bail!(
+            "Kernel image missing at {} — extlinux.conf's KERNEL line will fail in \
+             U-Boot. Verify install_kernel placed vmlinuz-{} in the rootfs /boot.",
+            vmlinuz_src.display(),
+            board.name()
+        );
+    }
+    let initramfs_src = boot_src.join(format!("initramfs-{}", board.name()));
+    if !initramfs_src.exists() {
+        bail!(
+            "Initramfs missing at {} — extlinux.conf's INITRD line will fail in \
+             U-Boot. Check that mkinitfs ran inside the chroot and produced \
+             initramfs-{}.",
+            initramfs_src.display(),
+            board.name()
+        );
+    }
+    let extlinux_conf = boot_src.join("extlinux/extlinux.conf");
+    if !extlinux_conf.exists() {
+        bail!(
+            "extlinux.conf missing at {} — U-Boot pxe_utils will refuse to boot \
+             without a config file on the FAT partition. Check write_extlinux_conf.",
+            extlinux_conf.display()
+        );
+    }
 
-        // Copy extlinux/ directory
-        let extlinux_src = boot_src.join("extlinux");
-        if extlinux_src.exists() {
-            run("mmd", &["-i", boot_img_str, "::extlinux"], None).ok();
-            copy_into_vfat(&boot_img, &extlinux_src, "::extlinux/")?;
-        }
-
-        // Copy only the board-specific DTB — the full dtbs/ tree can be 100+ MiB
-        let dts = board.dts().unwrap_or(board.name());
-        let dtb_file = format!("{}.dtb", dts);
-        let dtb_src = boot_src.join("dtbs").join(board.name()).join(&dtb_file);
-        if dtb_src.exists() {
-            let dtb_dir_vfat = format!("::dtbs/{}", board.name());
-            run("mmd", &["-i", boot_img_str, "::dtbs"], None).ok();
-            run("mmd", &["-i", boot_img_str, dtb_dir_vfat.as_str()], None).ok();
-            let dest = format!("::dtbs/{}/{}", board.name(), dtb_file);
-            let src_str = dtb_src.to_str().context("Non-UTF8 dtb path")?;
-            run("mcopy", &["-i", boot_img_str, src_str, dest.as_str()], None)
-                .with_context(|| format!("mcopy failed for {}", dtb_src.display()))?;
-        } else {
-            info!("Board DTB not found at {} — skipping vfat DTB copy", dtb_src.display());
+    // Copy top-level files only (vmlinuz-*, initramfs-*, etc.) — skip subdirs
+    for entry in std::fs::read_dir(&boot_src).context("read boot dir")? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let src_str = entry.path().to_str().context("Non-UTF8 boot file")?.to_string();
+            let dest = format!("::{}", name);
+            run("mcopy", &["-i", boot_img_str, src_str.as_str(), dest.as_str()], None)
+                .with_context(|| format!("mcopy failed for boot/{}", name))?;
         }
     }
+
+    // Copy extlinux/ directory
+    let extlinux_src = boot_src.join("extlinux");
+    run("mmd", &["-i", boot_img_str, "::extlinux"], None).ok();
+    copy_into_vfat(&boot_img, &extlinux_src, "::extlinux/")?;
+
+    // Copy only the board-specific DTB — the full dtbs/ tree can be 100+ MiB.
+    // A missing DTB is an unconditional boot failure: extlinux.conf carries an
+    // `FDT /dtbs/<board>/<dts>.dtb` line and U-Boot's pxe_utils refuses to boot
+    // the LABEL when the FDT path is unreachable on the FAT partition. The
+    // earlier silent `info!` skip masked this — image build "succeeded" but the
+    // flashed board dropped to U-Boot prompt with "Skipping ...: failed to load
+    // fdt". Hard-fail with a clear message instead.
+    let dts = board.dts().unwrap_or(board.name());
+    let dtb_file = format!("{}.dtb", dts);
+    let dtb_src = boot_src.join("dtbs").join(board.name()).join(&dtb_file);
+    if !dtb_src.exists() {
+        bail!(
+            "Board DTB not found at {} — extlinux.conf references this path and \
+             U-Boot will refuse to boot without it. Check that kernel.dtb_dir \
+             (arch/arm64/boot/dts/<vendor>) actually contains '{}.dtb' after \
+             the kernel build.",
+            dtb_src.display(),
+            dts
+        );
+    }
+    let dtb_dir_vfat = format!("::dtbs/{}", board.name());
+    run("mmd", &["-i", boot_img_str, "::dtbs"], None).ok();
+    run("mmd", &["-i", boot_img_str, dtb_dir_vfat.as_str()], None).ok();
+    let dest = format!("::dtbs/{}/{}", board.name(), dtb_file);
+    let src_str = dtb_src.to_str().context("Non-UTF8 dtb path")?;
+    run("mcopy", &["-i", boot_img_str, src_str, dest.as_str()], None)
+        .with_context(|| format!("mcopy failed for {}", dtb_src.display()))?;
 
     // dd boot.img into image at correct offset
     let offset = partition_offset_sectors(parts, "/boot")?;
@@ -324,6 +482,7 @@ fn populate_rootfs_partition(
             // mke2fs -d fails to open them. Temporarily add read/exec, then fix
             // the ext4 inodes back to the correct mode with debugfs.
             let patches = patch_unreadable_files(rootfs_dir)?;
+            crate::guard::bail_if_aborted()?;
             // -b 1024 locks block size to 1KiB so `size_blocks_str` (our KiB count) is
             // interpreted correctly; Alpine's mke2fs.conf defaults to 4096, which would
             // create a rootfs 4× too large and overflow the partition.
@@ -334,6 +493,13 @@ fn populate_rootfs_partition(
             // byte-for-byte equal. Byte-safe (not chars().take) so multi-byte UTF-8
             // doesn't land on a half-codepoint and silently desync.
             let trunc_label: String = crate::rootfs::truncate_ext_label(rootfs_label);
+            // -O ^orphan_file disables the ext4 orphan_file feature. e2fsprogs >= 1.47
+            // enables it by default, but its on-disk inode sizing interacts badly with
+            // a 1KiB block size + small-image + offline `-d` populate: the kernel mount
+            // path checks the orphan_file inode size against expected bounds and rejects
+            // with `EXT4-fs: orphan file too big: <bytes>` → `mount failed`. The feature
+            // is a perf optimization for parallel unlink, not load-bearing for boot;
+            // dropping it makes the image mountable on every kernel that supports ext4.
             let result = run(
                 "mke2fs",
                 &[
@@ -341,6 +507,8 @@ fn populate_rootfs_partition(
                     fs_type,
                     "-b",
                     "1024",
+                    "-O",
+                    "^orphan_file",
                     "-L",
                     trunc_label.as_str(),
                     "-d",
