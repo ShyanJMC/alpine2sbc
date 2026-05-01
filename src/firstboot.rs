@@ -88,18 +88,42 @@ pub fn generate_firstboot_script(config: &FirstbootConfig) -> String {
         "#!/bin/sh\n\
          set -u\n\
          \n\
+         # /var/log/firstboot.log lives on the rootfs ext4 — the operator can only\n\
+         # read it from the booted system or by mounting the SD's second partition\n\
+         # on a Linux box. /boot/firstboot.log mirrors the same content onto the\n\
+         # FAT partition, which any OS (Windows / macOS / Linux / BSD) mounts out\n\
+         # of the box from a USB-SD reader. When firstboot fails on a headless\n\
+         # board with no serial cable attached, pull the SD, mount /boot, read\n\
+         # the log — 30-second triage instead of \"why is this image bricked\".\n\
+         # We can't use `tee` via process-substitution (`exec > >(tee ...)`) here\n\
+         # because the firstboot service runs under busybox sh / dash, neither\n\
+         # of which supports `>(...)`. Instead, redirect to a single primary log\n\
+         # and snapshot to /boot at every checkpoint with a tiny mirror() helper\n\
+         # — robust against partial writes, no extra processes.\n\
          LOG=/var/log/firstboot.log\n\
-         exec >> $LOG 2>&1\n\
+         BOOT_LOG=/boot/firstboot.log\n\
+         exec >> \"$LOG\" 2>&1\n\
          echo \"=== firstboot run started at $(date -Iseconds) ===\"\n\
          \n\
-         # The `exec >>` above pipes every later echo into $LOG, so on a headless\n\
-         # serial install the operator sees nothing past the ebegin banner from\n\
-         # the OpenRC wrapper when firstboot errors out. Mirror fatal messages to\n\
-         # /dev/console explicitly so the cause shows up on the attached UART\n\
-         # / HDMI console and the rescue cycle isn't \"pull the SD, mount on a PC,\n\
-         # read /var/log/firstboot.log\". /dev/console may be read-only or absent\n\
-         # in some edge cases (detached serial during `reboot`), so swallow the\n\
-         # redirect error with `|| true`.\n\
+         # Snapshot the run log to /boot. Called at each major step so a crash\n\
+         # in the next step still leaves a useful tail on the FAT partition.\n\
+         # `cp` rather than rotating writes — /boot is vfat (no append-only\n\
+         # semantics); each snapshot fully replaces the prior copy so the file\n\
+         # always reflects the current state of $LOG.\n\
+         mirror() {\n\
+             cp \"$LOG\" \"$BOOT_LOG\" 2>/dev/null || true\n\
+             sync 2>/dev/null || true\n\
+         }\n\
+         mirror\n\
+         \n\
+         # The redirect above pipes every later echo into both logs, so on a\n\
+         # headless serial install the operator sees nothing past the ebegin\n\
+         # banner from the OpenRC wrapper when firstboot errors out. Mirror fatal\n\
+         # messages to /dev/console explicitly so the cause shows up on the\n\
+         # attached UART / HDMI console and the rescue cycle isn't \"pull the SD,\n\
+         # mount on a PC, read /var/log/firstboot.log\". /dev/console may be\n\
+         # read-only or absent in some edge cases (detached serial during\n\
+         # `reboot`), so swallow the redirect error with `|| true`.\n\
          fail() {\n\
              echo \"FATAL: $*\"\n\
              printf 'firstboot FATAL: %s\\n' \"$*\" > /dev/console 2>/dev/null || true\n\
@@ -166,7 +190,8 @@ pub fn generate_firstboot_script(config: &FirstbootConfig) -> String {
              # cards the BLKRRPART completion can lag the partprobe return.\n\
              sleep 1\n\
              resize2fs \"$ROOT_DEV\" || fail 'resize2fs failed'\n\
-             sync\n\n"
+             sync\n\
+             mirror\n\n"
         );
     }
 
@@ -183,7 +208,8 @@ pub fn generate_firstboot_script(config: &FirstbootConfig) -> String {
                ssh-keygen -A || fail 'ssh-keygen -A failed'\n\
              else\n\
                echo 'ssh-keygen not installed, skipping host-key regen'\n\
-             fi\n\n"
+             fi\n\
+             mirror\n\n"
         );
     }
 
@@ -204,7 +230,8 @@ pub fn generate_firstboot_script(config: &FirstbootConfig) -> String {
                fail 'no machine-id source (install dbus or ensure /proc/sys/kernel/random/uuid is readable)'\n\
              fi\n\
              mkdir -p /var/lib/dbus\n\
-             ln -sf /etc/machine-id /var/lib/dbus/machine-id\n\n"
+             ln -sf /etc/machine-id /var/lib/dbus/machine-id\n\
+             mirror\n\n"
         );
     }
 
@@ -232,11 +259,15 @@ pub fn generate_firstboot_script(config: &FirstbootConfig) -> String {
         ));
     }
 
-    script.push_str("echo \"=== firstboot completed at $(date -Iseconds) ===\"\n");
+    script.push_str(
+        "echo \"=== firstboot completed at $(date -Iseconds) ===\"\n\
+         mirror\n",
+    );
     script
 }
 
 /// Actions list for inclusion in build documentation.
+#[allow(dead_code)]
 pub fn firstboot_actions_list(config: &FirstbootConfig) -> Vec<String> {
     let mut actions = vec![];
     if !config.enabled {
