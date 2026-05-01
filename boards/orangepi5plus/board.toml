@@ -32,6 +32,16 @@ boot_files = []
 
 [boot]
 loader = "extlinux"
+# Primary console: ttyS2 (DesignWare 8250 UART2). CONFIG_SERIAL_8250_DW=y is
+# pinned in rk3588-server.config so /dev/ttyS2 registers reliably at boot.
+# ttyFIQ0 (rockchip_fiq_debugger) was the previous primary but is unreliable:
+# the FIQ debugger console only registers after rockchip_fiq_debugger probes,
+# and any deferred-probe / driver hang silently drops every printk after
+# earlycon hand-off. Operators then see nothing on UART between the initramfs
+# banner and the kernel's `panic_timeout=10` reboot countdown — root cause
+# disappears into the void. Plain ttyS2 routes through the standard 8250
+# console driver which is wired up immediately after subsys_initcall and
+# survives any RK BSP driver instability.
 console = "ttyS2,1500000"
 root_part_label = "rootfs"
 # net.ifnames=0 — eudev-openrc (pulled when the operator requests eudev in
@@ -42,7 +52,42 @@ root_part_label = "rootfs"
 # "interface eth0 not found" and the board comes up with only loopback. Freezing
 # to kernel names via cmdline is the universal fix regardless of which device
 # manager is active.
-extra_cmdline = "earlycon=uart8250,mmio32,0xfeb50000 console=ttyFIQ0 console=tty1 net.ifnames=0"
+#
+# `console=tty1` stays here as a secondary console so HDMI-connected operators
+# also see kernel output; the primary `console=` (rendered LAST in APPEND) is
+# ttyS2 from [boot].console above, so /dev/console binds to the serial line.
+#
+# keep_bootcon — earlycon=uart8250 normally hands off to the registered serial
+# console once it probes, then detaches. If the real console driver is late
+# (or wedges), printk traffic between hand-off and the actual `panic` line is
+# lost. keep_bootcon forces earlycon to stay attached for the full boot, so
+# every kernel message reaches UART even if the primary console driver
+# stumbles. Costs nothing on a working boot, saves the day on a failing one.
+#
+# loglevel=8 ignore_loglevel — print every kernel message including KERN_DEBUG
+# to console. Diagnostic; once boots are stable both can be removed (defaults
+# are loglevel=4 which hides KERN_INFO and KERN_DEBUG).
+#
+# printk.always_kmsg_dump=1 — fire every registered kmsg_dumper (pstore
+# included) on panic / oops / shutdown / halt / kexec, not just on panic.
+# Combined with the save-bootlog OpenRC service this catches clean reboots
+# in addition to crashes, which is useful for tracking flaky shutdowns.
+#
+# log_buf_len=4M — quadruple the default 256 KiB ring buffer so a verbose
+# boot doesn't lose early messages by the time the save-bootlog service
+# snapshots dmesg into /boot/log. 4 MiB is cheap on 16 GiB boards.
+#
+# pcie_aspm=off — RK3588's combo-PHY ASPM (Active-State Power Management)
+# state machine is documented-broken on rk-6.1-rkr4.x kernels: an NVMe in the
+# M.2 slot drops out under sustained write load when the L0s/L1 transitions
+# fire faster than the PHY can re-train, producing
+#   `nvme nvme0: I/O 123 QID 4 timeout, aborting`
+# in dmesg and a frozen rootfs until a power cycle. ASPM yields ~150 mW idle
+# savings — not worth the loss-of-rootfs risk on a server. With ASPM off the
+# PHY stays in L0 always and the NVMe is rock-solid. Mainline 6.10+ has
+# fixes; once this image moves to a newer base kernel this token can be
+# dropped. (Same flag fixes spurious AER errors on the 2.5G NIC.)
+extra_cmdline = "earlycon=uart8250,mmio32,0xfeb50000 keep_bootcon loglevel=8 ignore_loglevel printk.always_kmsg_dump=1 log_buf_len=4M console=tty1 net.ifnames=0 pcie_aspm=off"
 
 [network]
 # Keep this list short so `rc-service networking start` does not block on

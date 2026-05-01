@@ -14,12 +14,15 @@ impl Arch {
     pub fn alpine_arch(&self) -> &str {
         match self { Arch::Aarch64 => "aarch64" }
     }
+    #[allow(dead_code)]
     pub fn qemu_binary(&self) -> &str {
         match self { Arch::Aarch64 => "qemu-aarch64-static" }
     }
+    #[allow(dead_code)]
     pub fn linux_arch(&self) -> &str {
         match self { Arch::Aarch64 => "arm64" }
     }
+    #[allow(dead_code)]
     pub fn cross_triple(&self) -> &str {
         match self { Arch::Aarch64 => "aarch64-linux-musl" }
     }
@@ -73,6 +76,7 @@ pub struct UbootBoardConfig {
 }
 
 #[derive(Debug, Deserialize)]
+#[allow(dead_code)]
 pub struct FirmwareBoardConfig {
     pub dtb_path: Option<String>,
     #[serde(default)]
@@ -84,6 +88,7 @@ pub struct FirmwareBoardConfig {
 }
 
 #[derive(Debug, Deserialize)]
+#[allow(dead_code)]
 pub struct BootBoardConfig {
     pub loader: String,
     pub console: String,
