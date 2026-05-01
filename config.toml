@@ -1,63 +1,132 @@
-# alpine-sbc-builder configuration
-# This file configures the image to be built.
+# alpine-sbc-builder — full configuration reference
+#
+# Active settings build the Orange Pi 5 Plus image used by `cargo run -- build`.
+# Every other section in this file is COMMENTED-OUT example syntax for fields
+# the schema accepts but this build doesn't currently use. Uncomment + adjust
+# to enable.
+#
+# Schema source of truth: src/config.rs (`Config` and per-section structs).
+# Validation rules: src/config.rs::validate_config.
 
+# ── extends (optional, single-level) ─────────────────────────────────────────
+# Inherit from a parent config.toml. Paths are relative to THIS file. Lists
+# (packages.install, packages.repositories, services.enable) are union-merged;
+# every other scalar/table is child-overrides-parent. No cycles, no chains.
+#
+# extends = "../shared/base.toml"
+
+
+# ── [image] ──────────────────────────────────────────────────────────────────
 [image]
-# Target board (must match a directory name under boards/)
+# Target board — must match a directory name under boards/.
 board = "orangepi5plus"
-# Alpine Linux version for the rootfs
+
+# Alpine release. Either a pinned version (e.g. "3.20") or "edge".
+# "edge" resolves to the current minirootfs filename + sha256 published at
+# https://dl-cdn.alpinelinux.org/alpine/edge/releases/aarch64/latest-releases.yaml
 alpine_version = "edge"
-# Output image filename
+
+# Output filename. Tokens substituted at write time: {board}, {version}, {date}.
+# If omitted, defaults to "alpine-{board}-{version}.img".
 output = "alpine-orangepi5plus.img"
-# Total image size in MiB
+
+# Total raw image size in MiB. Must be >= 512. Includes /boot + rootfs +
+# bootloader region. firstboot.sh expands the rootfs partition to fill the
+# real SD card on first boot, so this can stay small.
 image_size_mib = 2048
-# Root filesystem type
+
+# Root filesystem type — one of: ext4, f2fs, btrfs.
 rootfs_type = "ext4"
-# Hostname for the generated image
+
+# Hostname written to /etc/hostname and /etc/hosts.
 hostname = "opi5plus"
-# Timezone
+
+# IANA timezone. Must exist under /usr/share/zoneinfo on the target.
+# Requires the `tzdata` package (already in the baseline set).
 timezone = "America/Buenos_Aires"
 
+# Locale for /etc/profile.d. Default "C.UTF-8" — Alpine doesn't ship a libc
+# locale generator like glibc, so anything beyond the C.* family needs the
+# `musl-locales` package added via [packages].
+# locale = "C.UTF-8"
+
+
+# ── [user] (legacy single-user format) ───────────────────────────────────────
+# Either [user] OR [[users]] is required. [[users]] is preferred for new
+# configs. validate_config rejects images with neither.
 [user]
-# Non-root user to create
 name = "admin"
+
+# Provide EXACTLY ONE of password_hash / password_plain.
 #
-# Password hash — generate with one of these commands, then paste the full output below:
-#
-#   openssl passwd -6 'yourpassword'
-#       → prints $6$<salt>$<hash>  (SHA-512, most portable)
-#
+# password_hash — SHA-512 crypt ($6$…). Generate with one of:
+#   openssl passwd -6                    (prompts twice; nothing in shell history)
+#   openssl passwd -6 'pw'               (one-shot; visible in `history`)
+#   mkpasswd -m sha-512                  (Debian: 'whois' pkg; Arch: 'mkpasswd')
 #   python3 -c "import crypt,getpass; print(crypt.crypt(getpass.getpass(), crypt.mksalt(crypt.METHOD_SHA512)))"
-#       → prompts for password interactively, never echoes it
-#
-#   mkpasswd -m sha-512 'yourpassword'
-#       → same format; requires 'whois' package (Debian/Ubuntu) or 'mkpasswd' (Arch)
-#
-# Paste the full $6$... string (including the leading $6$) as the value below.
-# Do NOT wrap it in quotes beyond the TOML string delimiters.
-# To avoid leaking the password in shell history, prefer the interactive form:
-#   openssl passwd -6        (prompts twice, no argument)
-#
-password_hash = "$6$rounds=10000$saltsalt$hashhashhashhash"
-# Groups the user belongs to
+# Paste the FULL `$6$<salt>$<hash>` string verbatim.
+password_hash = "$6$<salt>$<hash>"
+
+# password_plain — alternative for throwaway dev images. Hashed at build time
+# via `openssl passwd -6 -stdin`; the plaintext is NEVER written to the image,
+# only this config.toml on the build host. Avoid in production.
+# password_plain = "throwaway-dev-only"
+
+# Group memberships. `wheel` enables doas/sudo escalation. Missing groups are
+# auto-created with the next free system GID (900–999) and a warning logged.
 groups = ["wheel", "audio", "video", "netdev"]
-# SSH authorized keys (one per line)
+
+# SSH public keys appended to ~/.ssh/authorized_keys (mode 0600).
 ssh_keys = [
-    "ssh-ed25519 AAAAC3Nz... user@workstation",
+#    "ssh-ed25519 AAAAC3Nz... user@workstation",
 ]
-# Shell
+
+# Login shell. Must exist in the rootfs (/bin/ash from busybox is default).
 shell = "/bin/ash"
 
-[sudo]
-# Whether to install and configure doas (Alpine's sudo alternative)
-# doas is simpler and auditable — preferred over sudo for Alpine
-use_doas = true
-# If true, require password for privilege escalation
-require_password = true
-# Extra doas rules (appended to /etc/doas.d/user.conf)
-extra_rules = []
 
+# ── [[users]] (preferred multi-user format) ──────────────────────────────────
+# Use this OR [user] above, not both. Exactly one entry may set
+# `primary = true` — that user is the default sudo/doas escalation target. If
+# none is marked primary, the first entry wins.
+#
+# [[users]]
+# name = "alice"
+# primary = true
+# password_hash = "$6$..."
+# groups = ["wheel", "podman"]
+# ssh_keys = ["ssh-ed25519 AAAAC3Nz... alice@laptop"]
+# shell = "/bin/ash"
+#
+# [[users]]
+# name = "bob"
+# password_plain = "ci-only"
+# groups = ["video"]
+
+
+# ── [sudo] ───────────────────────────────────────────────────────────────────
+[sudo]
+# doas (OpenBSD-style) is the Alpine convention. Set false to use sudo.
+# Either way, only `wheel` members can escalate by default.
+use_doas = true
+
+# Require password on every escalation. false → NOPASSWD-style rules. Audit
+# trails on doas show which user invoked which command either way.
+require_password = true
+
+# Extra rules appended to /etc/doas.d/user.conf (or /etc/sudoers.d/user when
+# use_doas = false). Free-form lines, no validation.
+extra_rules = [
+#    "permit nopass admin cmd /sbin/poweroff",
+]
+
+
+# ── [packages] ───────────────────────────────────────────────────────────────
+# All four lists below are merged + deduped before `apk add`. Split is
+# cosmetic — there's no semantic difference between base/network/system/extra
+# at build time. The `install` list (SPEC-compatible flat form) is also
+# unioned in.
 [packages]
-# Base system packages (always installed)
 base = [
     "alpine-base",
     "openrc",
@@ -68,7 +137,6 @@ base = [
     "blkid",
 ]
 
-# Networking
 network = [
     "ifupdown-ng",
     "dhcpcd",
@@ -79,7 +147,6 @@ network = [
     "curl",
 ]
 
-# System utilities
 system = [
     "doas",
     "htop",
@@ -90,7 +157,6 @@ system = [
     "dcron",
 ]
 
-# Extra packages the user wants
 extra = [
     "git",
     "tmux",
@@ -101,15 +167,116 @@ extra = [
     "openssh",
 ]
 
-# Custom APK repositories to add (for self-hosted kernel packages etc.)
-[packages.repositories]
-# Name = URL
-# self_hosted = "https://your-server.example.com/alpine/packages"
+# Flat SPEC form — equivalent to extra=. Use whichever you prefer.
+# install = ["nano", "rsync"]
 
-[boot_firmware]
-# Self-hosted firmware repository for /boot contents
-# If set, the builder will fetch DTBs, u-boot, and extlinux.conf
-# from this URL instead of building from source.
-# This is useful for CI: build kernel once, publish artifacts,
-# then reference them here for image assembly.
+# Extra apk repositories. Merged with the standard Alpine main/community URLs.
+# Self-signed/private repos: drop the matching .rsa.pub into
+# build/rootfs/etc/apk/keys/ (handled by [hooks] when wired).
+[packages.repositories]
+# self_hosted = "https://your-server.example.com/alpine/packages"
+# testing     = "https://dl-cdn.alpinelinux.org/alpine/edge/testing"
+
+
+# ── [services] ───────────────────────────────────────────────────────────────
+# Extra OpenRC services to enable on top of those auto-added by package
+# postinstalls (sshd, chronyd, etc. enable themselves via *-openrc subpkgs).
+# Each name must match an init script under /etc/init.d/ in the rootfs.
+#
+# [services]
+# enable = ["nftables", "podman", "wg-quick.wg0"]
+
+
+# ── [network] ────────────────────────────────────────────────────────────────
+# Overrides the per-board default in board.toml. When present, it REPLACES the
+# board's auto/hotplug stanza — not merged. Each interface entry is either:
+#
+#   eth0 = "dhcp"          | "auto" | "manual"   (string form)
+#   eth0 = { mode = "static", address = "...", netmask = "...", gateway = "..." }
+#
+# Unknown mode strings fall back to dhcp with a warning.
+#
+# [network.interfaces]
+# eth0 = "dhcp"
+# eth1 = { mode = "static", address = "192.168.10.5", netmask = "255.255.255.0", gateway = "192.168.10.1" }
+# wlan0 = "manual"
+#
+# [network.dns]
+# nameservers = ["1.1.1.1", "9.9.9.9"]
+
+
+# ── [boot_firmware] ──────────────────────────────────────────────────────────
+# Pre-built /boot contents (DTBs, vmlinuz, initramfs, extlinux.conf, U-Boot
+# blobs) fetched from a URL instead of compiled. Useful in CI: build kernel
+# once, publish artifacts, reference here for image assembly. When set, the
+# kernel and U-Boot phases are skipped.
+#
+# [boot_firmware]
 # base_url = "https://your-server.example.com/firmware/orangepi5plus"
+
+
+# ── [kernel] (SPEC-compatible override; takes precedence over board.toml) ────
+# mode = "build"  → compile from source (default behaviour for board.toml)
+# mode = "apk"    → install a pre-built linux-* package from a repo
+# mode = "firmware" → fetch a tarball/dir of vmlinuz+modules+dtbs
+#
+# [kernel]
+# mode = "build"
+#
+# [kernel.build]
+# source = "https://github.com/armbian/linux-rockchip.git"
+# branch = "rk-6.1-rkr4.1"
+# defconfig = "rockchip_linux_defconfig"
+# config_fragments = ["rk3588-server.config"]   # paths relative to boards/<board>/boot/
+#
+# [kernel.apk]
+# package = "linux-rockchip-rk3588"
+# repository = "https://your-server.example.com/alpine/packages"
+#
+# [kernel.firmware]
+# url  = "https://your-server.example.com/kernels/rk3588/6.1.84.tar.gz"
+# path = "/some/local/staging/dir"   # alternative to url
+
+
+# ── [uboot] (SPEC-compatible override; takes precedence over board.toml) ─────
+# mode = "build"    → compile U-Boot + rkbin
+# mode = "prebuilt" → fetch idbloader.img + u-boot.itb from a URL
+#
+# [uboot]
+# mode = "build"
+#
+# [uboot.build]
+# source = "https://github.com/u-boot/u-boot.git"
+# tag = "v2024.10"
+# defconfig = "orangepi-5-plus-rk3588_defconfig"
+# rkbin_source = "https://github.com/rockchip-linux/rkbin.git"
+#
+# Prebuilt:
+# [uboot]
+# mode = "prebuilt"
+# url = "https://your-server.example.com/uboot/orangepi5plus/u-boot.itb"
+# sha256 = "abc123..."   # optional integrity pin
+
+
+# ── [publish] (phase 7 — placeholder, not yet wired) ─────────────────────────
+# Where to send the built .img.xz + .sha256 + .md once the build succeeds.
+# Exactly one of the sub-tables below should match `method`.
+#
+# [publish]
+# method = "github"   # or "rsync" | "s3" | "local"
+#
+# [publish.github]
+# repo = "youruser/alpine-sbc-images"
+# token_env = "GH_TOKEN"             # name of env var holding the PAT
+# tag_pattern = "v{version}-{date}"
+#
+# [publish.rsync]
+# dest = "user@host:/srv/images/"
+#
+# [publish.s3]
+# bucket = "my-images"
+# prefix = "alpine/orangepi5plus/"
+# region = "us-east-1"
+#
+# [publish.local]
+# path = "/var/www/html/images/"

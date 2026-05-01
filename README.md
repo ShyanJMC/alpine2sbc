@@ -8,7 +8,20 @@ Handles kernel compilation (in a QEMU-emulated aarch64 chroot), U-Boot integrati
 
 | Board | SoC | Status |
 |---|---|---|
-| Orange Pi 5 Plus | RK3588 | Active development |
+| Orange Pi 5 Plus | RK3588 | End-to-end build verified; hardware-tested on real silicon (with the touchscreen / Mali / DMC / PCIe boot fixes documented in CLAUDE.md). |
+
+## Pipeline
+
+| Phase | What happens |
+|---|---|
+| 1 — validate | Parse `config.toml`, deep-validate `board.toml` (`validate_board_static`: bad SoC string, slashes/extension in dts, baud rate not in standard list, unsupported arch, reserved tokens in `extra_cmdline`, `root_part_label` not matching any partition label), check host tools. |
+| 2 — prepare | Download Alpine minirootfs (edge: resolves filename + sha256 from `latest-releases.yaml`; pinned: fetches `alpine-minirootfs-X.Y.Z-aarch64.tar.gz` + `.sha256`). |
+| 3 — kernel | `git clone --depth 1 --branch <branch> <source>` on the host; `make ARCH=arm64 <defconfig>` in chroot; merge fragments via `merge_config.sh -m` then `scripts/config --disable` for every `=n` line; purge stale `.ko`; `make Image modules dtbs` + `modules_install INSTALL_MOD_STRIP=1`; tar modules. Podman kernel-feature audit fires here on the resulting `.config`. |
+| 4 — uboot | RK3588: clone U-Boot v2024.10 + rkbin; truncate `scripts/dtc/pylibfdt/Makefile` (twice — defconfig regenerates it); `pip install --break-system-packages pyelftools`; write `pkg_resources` shim for binman; `make` with `BL31=$(rkbin/bin/rk35/rk3588_bl31_v*.elf)` + `ROCKCHIP_TPL=$(rkbin/bin/rk35/rk3588_ddr_*v*.bin ! eyescan)`. Produces `idbloader.img` + `u-boot.itb`. |
+| 5 — rootfs | bwrap chroot, `apk update + apk add` baseline (`alpine-base openrc busybox-openrc mkinitfs util-linux sfdisk gptfdisk parted e2fsprogs e2fsprogs-extra dosfstools dbus openssh tzdata ifupdown-ng wireless-regdb`) + user packages, write hostname/hosts/localtime/repos/fstab/interfaces/inittab/securetty, reapply baselayout files (apk stomps several), open-code user creation (single bwrap UID), lock root, write `/etc/subuid` + `/etc/subgid` for podman, drop `/etc/sysctl.d/99-sbc-builder-{security,containers}.conf`, write `/etc/login.defs` + `/etc/issue` + hardened `/etc/ssh/sshd_config` + `/etc/nftables.nft` + `/etc/conf.d/nftables`, install firstboot OpenRC service + script, write custom `mkinitfs.conf` + `features.d/rockchip-pcie.modules`, run `mkinitfs`, wipe machine-id + dbus uuid + random-seed (per-clone collision prevention), `verify_rootfs` (static walk: vmlinuz/initramfs/extlinux/DTB presence, ARM64 magic, FDT magic), then **runtime healthcheck** inside the chroot: `sshd -t`, `nft -c`, `getent passwd <user>`, `getent group wheel`, authorized_keys non-empty, kernel-module probes, `podman info` as the admin user. |
+| 6 — image | `truncate -s` raw image, `sfdisk` GPT layout, `mkfs.vfat -F 32 -s 2 -n <BOOT>` boot.img, mcopy kernel + initramfs + extlinux + board DTB into FAT (hard-fails on missing files), `mke2fs -t ext4 -b 1024 -L <root>` rootfs.img with on-the-fly mode patching for unreadable Alpine files (`bbsuid`) + `debugfs set_inode_field` mode restore + `sif uid 0/gid 0` whole-tree chown to root + `/home/<user>` chown back via `/etc/passwd` lookup, dd partitions into main image, dd `idbloader.img` at sector 64 + `u-boot.itb` at sector 16384, `verify_image` (sfdisk verify, U-Boot magic accepts `RKSD/RKBO/RKNS/RK35`, FAT BPB, ext4 superblock at right offset), `xz -9 -T0`, sha256, optional `minisign`, emit `<image>.xz.md` summary. |
+| 7 — publish | Placeholder. |
+
 
 ## Host dependencies
 
@@ -32,10 +45,12 @@ sudo pacman -S qemu-user-static bubblewrap util-linux e2fsprogs dosfstools mtool
 ## Build
 
 ```
-TMPDIR=/tmp CARGO_TARGET_DIR=/tmp/a2sbc-target cargo build --release
+TMPDIR=/home/<you>/tmpdir CARGO_TARGET_DIR=/home/<you>/tmpdir/a2sbc-target cargo build --release
 ```
 
-Binary: `target/release/alpine2sbc`
+Binary: `<CARGO_TARGET_DIR>/release/alpine2sbc`
+
+Both env vars are required for every cargo invocation in this project (rebuilds, `cargo check`, `cargo test`). Pointing them at a writable, non-`/tmp` location keeps the target tree off tmpfs and survives reboots.
 
 ## Usage
 
@@ -43,27 +58,127 @@ Binary: `target/release/alpine2sbc`
 alpine2sbc [OPTIONS] <COMMAND>
 
 COMMANDS:
-  build       Build a complete .img from config.toml (all phases)
-  kernel      Build/fetch only the kernel (phases 1-3)
-  publish     Publish built artifacts to a remote
-  list-boards List available board definitions
-  validate    Validate config.toml without building
+  build                    Build a complete .img from config.toml (all phases)
+  kernel                   Build/fetch only the kernel (phases 1-3)
+  publish                  Publish built artifacts to a remote (placeholder)
+  list-boards              List available board definitions
+  validate                 Validate config.toml + board.toml without building
+  flash                    Flash a built .img.xz to a removable block device
+  show-effective-config    Resolve extends= chain, print merged TOML annotated with source file
+  check-cves               Compare staged rootfs's installed packages against Alpine SecDB
 
-OPTIONS:
+TOP-LEVEL OPTIONS (apply to every subcommand):
   -c, --config <PATH>    Path to config.toml [default: ./config.toml]
   -w, --workdir <PATH>   Working directory [default: ./build]
   -v                     Verbose (-vv for debug)
   --clean                Remove workdir before starting
   -d, --dependencies     List all required external tools
+
+BUILD / KERNEL SUBCOMMAND OPTIONS:
+  -d, --delete-chroot      Delete build/chroot/ before phase 1 (full bwrap rebuild).
+                           NOTE: this -d is local to the subcommand and is distinct
+                           from the top-level -d/--dependencies.
+  --resume                 Skip phases already marked done in .state.toml.
+                           Mutually exclusive with --clean. Bails if config.toml
+                           hash changed since the last run.
+  --cve-fail-on <SEV>      build only — none|low|medium|high|critical. Default: none.
 ```
+
+### Which build to run after a code change
+
+After editing the source, pick the right invocation so the fix actually lands in the next image:
+
+| You changed | Run | Why |
+|---|---|---|
+| Phase 5 (rootfs) / phase 6 (image) code, or anything consumed only by them | `alpine2sbc build` | Chroot is reused (kernel + U-Boot already built — big time saver); rootfs and image regenerate. **Do not** pass `--resume` — phases 5/6 are marked done in `.state.toml` and resume would skip the very phase you fixed. |
+| Kernel source / config fragment / defconfig | `alpine2sbc build -d` | Stale `.config` and object files inside `build/chroot/build/kernel-src` will silently mask the change. `-d` nukes the chroot so the kernel rebuilds clean. |
+| U-Boot source / version pin / rkbin URL | `alpine2sbc build -d` | Same reason as kernel — U-Boot tree lives inside the chroot. |
+| Host-side only (validation, CLI, logging, hooks, docgen) AND a previous build was interrupted mid-phase | `alpine2sbc build --resume` | Resumes from the last incomplete phase; no rework. Only safe when the change does NOT alter phase output. |
+| Defconfig fragment OR `board.toml` partition layout | `alpine2sbc build -d --clean` | Touches everything downstream — kernel, U-Boot offsets, rootfs paths. |
+
+Rule of thumb: when in doubt, `build -d`. `--resume` is narrow — it's not a default.
 
 ### Quick start
 
-```
+```sh
 cp config.toml.example config.toml   # edit as needed
 alpine2sbc validate                   # check config + host deps
 alpine2sbc build                      # build the image
+alpine2sbc flash build/output/alpine-orangepi5plus.img.xz /dev/sdX
 ```
+
+### Hardening shipped by default
+
+Every image gets:
+
+- `root` account locked (`!` in shadow). Admin user is in `wheel`; `doas`/`sudo` provides escalation.
+- `/etc/ssh/sshd_config` rewritten over Alpine's default: `PermitRootLogin no`, `PasswordAuthentication no` if the admin user has at least one ssh_key (else `yes`), `MaxAuthTries 3`, `LoginGraceTime 30`, `ClientAliveInterval 60`, `ClientAliveCountMax 3`, `X11Forwarding no`, `AllowTcpForwarding no`, `PermitTunnel no`, `PermitEmptyPasswords no`, `ChallengeResponseAuthentication no`.
+- `/etc/sysctl.d/99-sbc-builder-security.conf`: `kernel.dmesg_restrict=1`, `kptr_restrict=2`, full ASLR, rp_filter, ICMP redirect blocking, syncookies.
+- `/etc/sysctl.d/99-sbc-builder-containers.conf` (only when podman is installed): `ip_forward`, `max_user_namespaces=15000`, inotify limits.
+- `/etc/nftables.nft` (only when `nftables` package installed): default-deny inet filter, port 22 open, ICMP allowed; service runs in the `boot` runlevel before sshd starts.
+- `/etc/login.defs`: `UMASK 027`, `PASS_MAX_DAYS 90`.
+- `/etc/issue`: legal "authorized use only" banner.
+- `/etc/subuid` + `/etc/subgid` (only when podman installed): one 65536-ID range per user starting at 100000 — required for rootless podman.
+- `firstboot` OpenRC service: resizes rootfs to fill the medium, regenerates SSH host keys + machine-id (so cloned SD cards don't share), mirrors its log to both `/var/log/firstboot.log` and `/boot/firstboot.log` (the FAT path is readable from any OS via SD reader for headless triage).
+- `wireless-regdb` (regulatory.db) shipped — silences cfg80211 noise and gives any future USB WiFi dongle a valid regdomain.
+- Build logs run through `secret::redact_log_line` — shadow hashes, OpenSSH/RSA private blocks, GitHub/AWS tokens, and `Authorization:` headers don't reach `logs/info.log` / `logs/error.log`.
+- SIGINT / SIGTERM caught — between-phase guard (`bail_if_aborted`) bails the build with a clean error when Ctrl+C arrives between phase 3 (kernel) → 5 (rootfs) → 6 (image), instead of leaving the chroot in an indeterminate state.
+- Post-rootfs runtime healthcheck — `sshd -t`, `nft -c`, `getent`, `podman info`, and kernel-module probes run inside the chroot. Build aborts on a syntactically broken sshd config, missing wheel group, empty authorized_keys, or unparseable nftables ruleset — class of issues `verify_rootfs`'s static walk can't catch.
+
+### Flash subcommand
+
+```
+alpine2sbc flash <IMAGE> <DEVICE> [--force-not-removable] [--no-verify]
+```
+
+- Refuses to write to a non-removable disk unless `--force-not-removable` is passed.
+- Refuses to write to a device with mounted partitions.
+- Prompts the operator to type the device path back to confirm (no `--yes` shortcut).
+- Auto-escalates via `doas` → `sudo` → `su` when the user can't write the device directly.
+- Post-flash verifies partition table (`sfdisk -l`) and U-Boot magic at offset 32 KiB (accepts `RKSD`/`RKBO`/`RKNS`/`RK35`).
+
+### Inspect effective config
+
+`config.toml` supports `extends = "<path>"` to layer on top of a base. After build-time merge it can be hard to know which file set what; `show-effective-config` prints the resolved TOML annotated with the source file per field:
+
+```sh
+alpine2sbc show-effective-config -c config.toml
+```
+
+### Audit installed packages against CVE feed
+
+After a build, walk the staged rootfs's apk database and compare against Alpine's SecDB advisory feed:
+
+```sh
+alpine2sbc build
+alpine2sbc check-cves -c config.toml
+```
+
+Emits a Markdown report. Exits non-zero if any matched advisory is at or above the configured fail-on threshold (defaults from `[cve]` config section, currently severity-based). Useful in CI to gate releases.
+
+### Build-lock for reproducibility
+
+A successful `build` writes `build/build.lock` capturing:
+- Alpine version + (future) APKINDEX hashes
+- Kernel mode, source URL, branch, version, (future) commit SHA + config hash
+- U-Boot mode + URL + sha256 (when prebuilt)
+- Final image SHA-256 + size in bytes
+- Hash of the `config.toml` used for the build
+
+This is the audit trail: a CI rebuild can re-derive the same `.img.xz` by feeding the same lockfile back. Currently rendered fields are advisory; the full reproducibility round-trip lands when `--locked` / `--update-lock` flags are wired.
+
+### Image signing (optional)
+
+Build emits the compressed image, its `.sha256`, and a Markdown summary `<image>.xz.md` next to the binary.
+Set the signing key path to also produce a `.minisig`:
+
+```sh
+export SBC_SIGNING_KEY=~/keys/sbc-release.key
+export SBC_SIGNING_PASSWORD='…'        # via env, never on command line
+alpine2sbc build
+```
+
+If neither `SBC_SIGNING_KEY` nor `~/.config/alpine-sbc-builder/minisign.key` exists, signing is silently skipped (dev builds work without ceremony).
 
 ---
 
