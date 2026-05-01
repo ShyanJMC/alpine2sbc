@@ -44,6 +44,29 @@ pub fn assemble_rootfs(
     // 5. Enter chroot, install packages, create user, enable services
     configure_via_chroot(&rootfs, config, board, kernel, alpine_version)?;
 
+    // 5b. Re-apply apk-DB-recorded modes on the host staging tree.
+    //
+    // bwrap unprivileged user-namespaces silently strip suid/sgid bits during
+    // apk extract: the kernel forbids setting setuid/setgid on inodes whose
+    // owner UID isn't mapped 1:1 in the namespace, even when the in-namespace
+    // process appears as "root". The result is that /usr/bin/doas ships at
+    // 0755 instead of 04755, /bin/mount, /bin/umount, /usr/bin/wall, bbsuid
+    // and friends all lose their privileged bits on disk. doas / sudo silently
+    // fail on the booted target ("Operation not permitted") because the
+    // setuid bit they rely on for euid=0 escalation is gone.
+    //
+    // Walk /lib/apk/db/installed for every `a:<uid>:<gid>:<mode>` (file) and
+    // `M:<uid>:<gid>:<mode>` (directory) override and `chmod` to that mode on
+    // the host. The host build process is the file owner (e.g. uid 1000), and
+    // POSIX allows owners to set suid/sgid bits on their own inodes, so this
+    // call lands the correct mode bits on disk. mke2fs -d in phase 6 then
+    // copies those mode bits straight into the ext4 inode table; the matching
+    // ownership pass `apply_apk_ownership_in_image` (image.rs) restores any
+    // non-zero uid/gid (e.g. unix_chkpwd 0:42:2755) directly into the image
+    // after chown_image_to_root flattens everything to 0:0.
+    apply_apk_modes_on_host(&rootfs)
+        .context("re-apply apk DB modes on host (suid/sgid bits)")?;
+
     // 6. Clean APK cache
     let cache_dir = rootfs.join("var/cache/apk");
     if cache_dir.exists() {
@@ -283,22 +306,22 @@ fn configure_system_files(
     let ifaces = generate_interfaces(config, board);
     write_file(rootfs, "etc/network/interfaces", &ifaces)?;
 
-    // /etc/inittab — ensure a serial getty matches the board's console=
-    // Alpine's default inittab only spawns getty on tty1..tty6. Without a matching
-    // serial line, headless SBC deployments have no login prompt after boot. We
-    // also feed `extra_cmdline` so any additional `console=<dev>` tokens (e.g.
-    // `console=ttyFIQ0` on RK3588 when the FIQ debugger owns the UART and
-    // /dev/ttyS2 isn't exposed) get their own getty entry.
+    // /etc/inittab — write the file from scratch. We own the openrc sysinit /
+    // boot / default lines, the standard tty1..tty6 getty block, and any
+    // serial console getty derived from `boot.console` + `console=<dev>`
+    // tokens in `extra_cmdline`. Owning the whole file (vs. appending to
+    // alpine-baselayout's stock copy) means a busted boot where login: appears
+    // without any openrc service banner can't happen — busybox-init reads the
+    // file we wrote, sees the `::sysinit:/sbin/openrc sysinit` lines, and
+    // drives the runlevels deterministically.
     //
-    // PID 1 is busybox /sbin/init (Alpine default). It reads this file and runs
-    // `::sysinit:/sbin/openrc sysinit`, `::sysinit:/sbin/openrc boot`,
-    // `::wait:/sbin/openrc default` to drive the OpenRC runlevels. We do NOT
-    // pass `init=` on the kernel cmdline: Alpine's `openrc` package ships
-    // `/sbin/openrc` + `/sbin/openrc-run` only — there is no `/sbin/openrc-init`
-    // binary, and a hardcoded `init=` to a missing path makes the kernel panic
-    // ("Requested init … failed (error -2)") with no fallback.
+    // We do NOT pass `init=` on the kernel cmdline: Alpine's `openrc` package
+    // ships `/sbin/openrc` + `/sbin/openrc-run` only — there is no
+    // `/sbin/openrc-init` binary, and a hardcoded `init=` to a missing path
+    // makes the kernel panic ("Requested init … failed (error -2)") with no
+    // fallback. PID 1 stays as busybox via /sbin/init → /bin/busybox.
     let extra_for_getty = board.toml.boot.extra_cmdline.as_deref().unwrap_or("");
-    ensure_serial_getty(rootfs, &board.toml.boot.console, extra_for_getty)?;
+    write_inittab(rootfs, &board.toml.boot.console, extra_for_getty)?;
 
     // /etc/securetty — serial login for root. Alpine's default list covers ttyS0..ttyS3
     // and tty1..tty8; boards using other consoles (ttyFIQ0 on Rockchip, ttyAMA* on AllWinner,
@@ -384,70 +407,134 @@ fn parse_console_token(raw: &str) -> Option<(String, String)> {
     }
 }
 
-/// Append `<tty>::respawn:/sbin/getty -L <baud> <tty> vt100` lines to /etc/inittab
-/// for every console device parsed from board.toml's `boot.console` plus each
-/// `console=<dev>` token in `extra_cmdline`. Covers the RK3588 case where the
-/// FIQ debugger (CONFIG_ROCKCHIP_FIQ_DEBUGGER=y) steals the UART so `/dev/ttyS2`
-/// doesn't exist at all — only `/dev/ttyFIQ0` is usable, and without a getty
-/// on it there's no login prompt on the serial line even though the kernel
-/// reached userspace. tty1..tty6 are skipped (baselayout's default inittab
-/// already covers them); adding a duplicate causes `getty: /dev/tty1: in use`
-/// respawn storms.
+/// Write a complete /etc/inittab from scratch, owned by the builder.
 ///
-/// Busybox getty positional args are `BAUD TTY [TERM]` (not `TTY BAUD`). Alpine's
-/// commented-out reference in the baselayout inittab is
-/// `getty -L 115200 ttyS0 vt100` — that's the shape we emit.
-fn ensure_serial_getty(rootfs: &Path, console: &str, extra_cmdline: &str) -> Result<()> {
-    let mut candidates: Vec<(String, String)> = Vec::new();
-    if let Some(c) = parse_console_token(console) {
-        candidates.push(c);
-    }
-    for tok in extra_cmdline.split_whitespace() {
-        if let Some(rest) = tok.strip_prefix("console=") {
-            if let Some(c) = parse_console_token(rest) {
-                candidates.push(c);
+/// We previously appended to whatever inittab the minirootfs / alpine-baselayout
+/// shipped, on the assumption that the package's `::sysinit:/sbin/openrc …`
+/// lines would always be present and always survive subsequent `apk add`
+/// operations. That assumption broke at least once on Alpine edge: a target
+/// boot ended directly at the busybox getty login prompt without any openrc
+/// service banner, because the `::sysinit:` lines were silently missing or
+/// misformatted. Owning the whole file removes that class of failure entirely
+/// and gives us a single line of provenance for what PID 1 actually executes.
+///
+/// The file emits, in order:
+///   1. `::sysinit:/sbin/openrc sysinit`   — mounts /proc, /sys, /dev, runs
+///      sysinit-runlevel scripts (devfs, dmesg, hwdrivers, udev/mdev).
+///   2. `::sysinit:/sbin/openrc boot`      — runs boot-runlevel scripts
+///      (loopback, hostname, modules, sysctl, networking, syslog, …).
+///   3. `::wait:/sbin/openrc default`      — runs default-runlevel scripts
+///      (sshd, chronyd, crond, firstboot, …) and waits for them.
+///   4. `tty1..tty6::respawn:/sbin/getty 38400 ttyN` — VT logins.
+///   5. `<serial>::respawn:/sbin/getty -L <baud> <serial> vt100` for each
+///      `console=` device on the kernel cmdline + `boot.console` in
+///      board.toml. Skips numeric `ttyN` (already covered above) and the
+///      `tty0` wildcard. Busybox getty arg order is `BAUD TTY [TERM]`.
+///   6. `::ctrlaltdel:/sbin/reboot` and `::shutdown:/sbin/openrc shutdown`.
+///
+/// Called twice during phase 5: once in `configure_system_files` (before any
+/// apk operations, gives the chroot a working init layout) and once in
+/// `configure_via_chroot` after `apk add` (re-asserts ownership in case any
+/// post-install hook touched the file). The function is idempotent so the
+/// second call is harmless.
+fn write_inittab(rootfs: &Path, console: &str, extra_cmdline: &str) -> Result<()> {
+    let mut serials: Vec<(String, String)> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let consider = |raw: &str, list: &mut Vec<(String, String)>, seen: &mut std::collections::HashSet<String>| {
+        if let Some((tty, baud)) = parse_console_token(raw) {
+            // Skip empties and the kernel "all consoles" alias.
+            if tty.is_empty() || tty == "tty0" {
+                return;
+            }
+            // Skip numeric ttyN (1..6) — those are covered by the fixed
+            // tty1..tty6 block below. tty10+ would technically be valid but
+            // we have no SBC use case and busybox respawns are noisy.
+            if tty.starts_with("tty")
+                && tty.len() > 3
+                && tty.as_bytes()[3].is_ascii_digit()
+            {
+                return;
+            }
+            if seen.insert(tty.clone()) {
+                list.push((tty, baud));
             }
         }
+    };
+    consider(console, &mut serials, &mut seen);
+    for tok in extra_cmdline.split_whitespace() {
+        if let Some(rest) = tok.strip_prefix("console=") {
+            consider(rest, &mut serials, &mut seen);
+        }
     }
 
-    let inittab_path = rootfs.join("etc/inittab");
-    let mut existing = std::fs::read_to_string(&inittab_path).unwrap_or_default();
-    let mut changed = false;
-
-    for (tty, baud) in candidates {
-        // Skip ttyN (numeric suffix like tty1..tty6) — baselayout inittab already
-        // spawns getty there. Skip empties and the loopback tty0 wildcard.
-        if tty.is_empty() || tty == "tty0" {
-            continue;
-        }
-        if tty.starts_with("tty") && tty.len() > 3 && tty.as_bytes()[3].is_ascii_digit() {
-            continue;
-        }
-        let marker = format!("{}::", tty);
-        if existing.lines().any(|l| l.trim_start().starts_with(&marker)) {
-            continue;
-        }
-        let line = format!(
-            "\n# Serial console getty for {tty} (added by alpine2sbc)\n\
+    // Inittab is kept ASCII-only on purpose. busybox-init's parser is small and
+    // we have observed boots where the openrc sysinit/wait lines did not fire
+    // even though the file existed at /etc/inittab with our content; one
+    // suspect was the UTF-8 em-dashes (U+2014, 0xE2 0x80 0x94) we previously
+    // emitted in comments. The parser DOES skip lines starting with `#`, but
+    // any byte sequence that confuses line buffering or read_line() is risky
+    // when the cost of caution is zero. Use plain ASCII hyphens.
+    //
+    // The first non-comment line writes a sentinel file *before* invoking
+    // openrc. After boot, the operator can run:
+    //     ls /var/log/inittab-fired   ; cat /var/log/openrc-trace.log
+    // - sentinel present  -> busybox-init read inittab (our lines fired)
+    // - sentinel missing  -> busybox-init fell back to its built-in defaults
+    //                        (so /etc/inittab was unreadable / unparsable)
+    // - openrc-trace.log  -> stdout/stderr from each `openrc <runlevel>` call
+    //                        with the exit code and timestamp. Survives reboot
+    //                        because /var/log is on the rootfs partition.
+    // The sentinel + trace use /bin/sh -c 'shell-cmd' because busybox-init
+    // executes the action's process via execvp WITHOUT shell interpretation
+    // (no redirection, no globbing). Wrapping in `sh -c` is the standard way
+    // to get redirection inside an inittab line.
+    let mut buf = String::from(
+        "# /etc/inittab - generated by alpine2sbc. Do not edit; regenerate with the builder.\n\
+         # Format: <id>:<runlevels>:<action>:<process>. busybox-init reads this file as PID 1.\n\
+         #\n\
+         # The sysinit/wait lines drive OpenRC through its three runlevels. If any of them\n\
+         # is missing, busybox-init falls back to its hardcoded default actions\n\
+         # (::sysinit:/etc/init.d/rcS + ::askfirst:/bin/sh) and OpenRC never runs.\n\
+         #\n\
+         # Action keywords match Alpine's stock /etc/inittab byte-for-byte:\n\
+         #   sysinit -> openrc 'sysinit' runlevel (devfs/dmesg/udev). Runs before busybox\n\
+         #             mounts /proc, /sys; the sysinit runlevel mounts them itself.\n\
+         #   wait    -> openrc 'boot' and 'default'. Each blocks until the runlevel\n\
+         #             completes before init proceeds.\n\
+         #\n\
+         # Sentinel + trace: see write_inittab() in src/rootfs.rs for the why.\n\
+         ::sysinit:/bin/sh -c 'mkdir -p /var/log; date -u > /var/log/inittab-fired'\n\
+         ::sysinit:/bin/sh -c 'echo \"=== sysinit @ $(date -u) ===\" >> /var/log/openrc-trace.log; /sbin/openrc sysinit >> /var/log/openrc-trace.log 2>&1; echo \"sysinit rc=$?\" >> /var/log/openrc-trace.log'\n\
+         ::wait:/bin/sh -c 'echo \"=== boot @ $(date -u) ===\" >> /var/log/openrc-trace.log; /sbin/openrc boot >> /var/log/openrc-trace.log 2>&1; echo \"boot rc=$?\" >> /var/log/openrc-trace.log'\n\
+         ::wait:/bin/sh -c 'echo \"=== default @ $(date -u) ===\" >> /var/log/openrc-trace.log; /sbin/openrc default >> /var/log/openrc-trace.log 2>&1; echo \"default rc=$?\" >> /var/log/openrc-trace.log'\n\
+         \n\
+         # Virtual console gettys (HDMI / DisplayPort).\n\
+         tty1::respawn:/sbin/getty 38400 tty1\n\
+         tty2::respawn:/sbin/getty 38400 tty2\n\
+         tty3::respawn:/sbin/getty 38400 tty3\n\
+         tty4::respawn:/sbin/getty 38400 tty4\n\
+         tty5::respawn:/sbin/getty 38400 tty5\n\
+         tty6::respawn:/sbin/getty 38400 tty6\n",
+    );
+    for (tty, baud) in &serials {
+        buf.push_str(&format!(
+            "\n# Serial console getty (alpine2sbc).\n\
              {tty}::respawn:/sbin/getty -L {baud} {tty} vt100\n",
             tty = tty,
             baud = baud,
-        );
-        if existing.is_empty() {
-            existing.push_str(&line);
-        } else if existing.ends_with('\n') {
-            existing.push_str(&line);
-        } else {
-            existing.push('\n');
-            existing.push_str(&line);
-        }
-        changed = true;
+        ));
     }
+    buf.push_str(
+        "\n# Three-finger salute reboots.\n\
+         ::ctrlaltdel:/sbin/reboot\n\
+         \n\
+         # Drain OpenRC's shutdown runlevel before the kernel halts.\n\
+         ::shutdown:/sbin/openrc shutdown\n",
+    );
 
-    if changed {
-        std::fs::write(&inittab_path, existing)
-            .with_context(|| format!("write {}", inittab_path.display()))?;
-    }
+    let inittab_path = rootfs.join("etc/inittab");
+    std::fs::write(&inittab_path, buf)
+        .with_context(|| format!("write {}", inittab_path.display()))?;
     Ok(())
 }
 
@@ -545,6 +632,110 @@ pub(crate) fn truncate_ext_label(raw: &str) -> String {
         end -= 1;
     }
     raw[..end].to_string()
+}
+
+/// Parse `lib/apk/db/installed` for explicit ownership/mode overrides on
+/// individual files (`a:<uid>:<gid>:<mode>`) and directories
+/// (`M:<uid>:<gid>:<mode>`). Returns a list of
+/// `(path_relative_to_rootfs, uid, gid, mode_octal)`. Mode is the 12-bit
+/// permission word (no S_IF* type bits) written by apk.
+///
+/// apk records overrides only when the file deviates from its packaging
+/// default (0644 file / 0755 dir, owned by 0:0). The set therefore covers
+/// exactly the inodes whose privileged bits matter: setuid (doas, sudo,
+/// /bin/mount), setgid (wall, crontab, unix_chkpwd), and the few non-zero
+/// gid assignments (shadow=42, wheel=10).
+pub(crate) fn parse_apk_overrides(rootfs: &Path) -> Result<Vec<(String, u32, u32, u32)>> {
+    let db_path = rootfs.join("lib/apk/db/installed");
+    if !db_path.exists() {
+        return Ok(Vec::new());
+    }
+    let content = std::fs::read_to_string(&db_path)
+        .with_context(|| format!("read {}", db_path.display()))?;
+    let mut overrides: Vec<(String, u32, u32, u32)> = Vec::new();
+    let mut cur_dir: Option<String> = None;
+    let mut cur_file: Option<String> = None;
+    for line in content.lines() {
+        if line.is_empty() {
+            cur_dir = None;
+            cur_file = None;
+            continue;
+        }
+        let (k, v) = match line.split_once(':') {
+            Some(kv) => kv,
+            None => continue,
+        };
+        match k {
+            "F" => {
+                cur_dir = Some(v.to_string());
+                cur_file = None;
+            }
+            "R" => {
+                cur_file = Some(v.to_string());
+            }
+            "a" => {
+                if let (Some(d), Some(f)) = (cur_dir.as_deref(), cur_file.as_deref()) {
+                    if let Some((uid, gid, mode)) = parse_uid_gid_mode(v) {
+                        let path = if d.is_empty() {
+                            f.to_string()
+                        } else {
+                            format!("{}/{}", d, f)
+                        };
+                        overrides.push((path, uid, gid, mode));
+                    }
+                }
+            }
+            "M" => {
+                if let Some(d) = cur_dir.as_deref() {
+                    if let Some((uid, gid, mode)) = parse_uid_gid_mode(v) {
+                        overrides.push((d.to_string(), uid, gid, mode));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(overrides)
+}
+
+fn parse_uid_gid_mode(s: &str) -> Option<(u32, u32, u32)> {
+    let parts: Vec<&str> = s.split(':').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let uid: u32 = parts[0].parse().ok()?;
+    let gid: u32 = parts[1].parse().ok()?;
+    let mode: u32 = u32::from_str_radix(parts[2], 8).ok()?;
+    Some((uid, gid, mode))
+}
+
+/// Walk `parse_apk_overrides` and chmod each entry on the host staging tree.
+/// The host build process owns these inodes (uid = builder, e.g. 1000), and
+/// POSIX allows owners to set setuid/setgid bits on their own files, so this
+/// call lands the correct privileged bits on disk where bwrap had stripped
+/// them. mke2fs -d in phase 6 then copies the mode straight into the ext4
+/// inode table; chown_image_to_root in phase 6 flattens uid/gid to 0:0
+/// without disturbing the mode field, and apply_apk_ownership_in_image
+/// restores the few non-zero gid entries afterwards.
+fn apply_apk_modes_on_host(rootfs: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let overrides = parse_apk_overrides(rootfs)?;
+    let mut applied = 0usize;
+    for (rel, _uid, _gid, mode) in &overrides {
+        let host_path = rootfs.join(rel);
+        let meta = match std::fs::symlink_metadata(&host_path) {
+            Ok(m) => m,
+            Err(_) => continue, // file vanished or never extracted
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        std::fs::set_permissions(&host_path, std::fs::Permissions::from_mode(*mode))
+            .with_context(|| format!("chmod 0{:o} {}", mode, host_path.display()))?;
+        applied += 1;
+    }
+    info!("Applied apk-DB modes to {} entries on host staging", applied);
+    Ok(())
 }
 
 /// FAT32 volume label is capped at 11 BYTES in its 8.3 legacy form; the kernel's
@@ -828,6 +1019,21 @@ fn configure_via_chroot(
         run_in_chroot(rootfs, "apk add --no-cache sudo").ok();
     }
 
+    // System users for daemons whose apk post-install scripts can fail silently
+    // under qemu-aarch64 user emulation inside bwrap. Alpine's chrony / dbus /
+    // busybox-openrc post-install hooks call `addgroup -S` + `adduser -S` with
+    // `2>/dev/null`, so any failure (qemu syscall edge-case, locked passwd file,
+    // etc.) is invisible at build time and surfaces only at first boot:
+    //   * Starting busybox klogd … start-stop-daemon: user 'klogd' not found
+    //   * Starting chronyd ... Could not get user/group ID of chrony
+    //   * checkpath: owner 'root:messagebus' not found
+    // Result: klogd/chronyd refuse to start, dbus refuses to chown its socket
+    // dir → polkit/avahi/podman+systemd-bridge degrade or fail. The clock-skew
+    // warning in dmesg is downstream of chronyd failing to start.
+    // Solution: ensure each daemon's user+group+shadow row exists. Idempotent:
+    // skips when already present from a successful post-install run.
+    ensure_system_users(rootfs, &all).context("Failed to ensure system users")?;
+
     // Re-apply the system files that `apk add` above may have stomped.
     //
     // /etc/inittab, /etc/securetty, /etc/shadow, /etc/fstab, /etc/hosts,
@@ -857,7 +1063,7 @@ fn configure_via_chroot(
     //     until dhcpcd rewrites it (OK on DHCP, broken on static-ip config).
     // All generators are idempotent / overwrite-on-write so re-running is safe.
     let extra = board.toml.boot.extra_cmdline.as_deref().unwrap_or("");
-    ensure_serial_getty(rootfs, &board.toml.boot.console, extra)?;
+    write_inittab(rootfs, &board.toml.boot.console, extra)?;
     ensure_securetty(rootfs, &board.toml.boot.console, extra)?;
     reapply_baselayout_files(rootfs, config, board, alpine_version)?;
 
@@ -900,6 +1106,81 @@ fn configure_via_chroot(
         write_file(rootfs, "etc/subuid", &subuid)?;
         write_file(rootfs, "etc/subgid", &subgid)?;
     }
+
+    // Enable rc_logger so every init-script's stdout/stderr lands in
+    // /var/log/rc.log, regardless of whether the operator was watching
+    // serial vs HDMI at boot time. Without this, openrc's `ebegin/eend`
+    // output goes ONLY to /dev/console (= the LAST `console=` token in the
+    // kernel cmdline). When a debug session starts post-boot, the only
+    // record of what happened during runlevel transitions is what the
+    // operator happened to capture live — which is none of it for a
+    // headless server pulled out of a rack the next day. Enabling this
+    // makes "what failed at boot" answerable by `cat /var/log/rc.log`.
+    //
+    // Stock /etc/rc.conf ships with the line commented out:
+    //   #rc_logger="NO"
+    // Replace it with an uncommented YES. We use a simple sed-style line
+    // rewrite via in-place read+write so the rest of the operator-tunable
+    // file (cgroup_mode, rc_parallel, rc_depend_strict, …) stays untouched.
+    let rc_conf_path = rootfs.join("etc/rc.conf");
+    if let Ok(mut content) = std::fs::read_to_string(&rc_conf_path) {
+        let mut changed = false;
+        // Match the commented stock line and replace with active form.
+        if let Some(idx) = content.find("#rc_logger=\"NO\"") {
+            content.replace_range(
+                idx..idx + "#rc_logger=\"NO\"".len(),
+                "rc_logger=\"YES\"",
+            );
+            changed = true;
+        } else if !content.lines().any(|l| l.trim_start().starts_with("rc_logger=")) {
+            // No line at all (unlikely on Alpine, but be safe). Append.
+            if !content.ends_with('\n') { content.push('\n'); }
+            content.push_str("rc_logger=\"YES\"\n");
+            changed = true;
+        }
+        if changed {
+            std::fs::write(&rc_conf_path, &content)
+                .with_context(|| format!("write {}", rc_conf_path.display()))?;
+        }
+    }
+
+    // /etc/init.d/rcS — busybox-init's hardcoded fallback action target. If
+    // /etc/inittab somehow becomes unreadable (FS corruption, an apk upgrade
+    // that ships an empty file, a future code path that doesn't write it),
+    // busybox-init falls back to its built-in default action set, the
+    // first of which is `::sysinit:/etc/init.d/rcS`. Without this file the
+    // fallback hits ENOENT, the system continues with no sysinit at all,
+    // and the operator sees `Please press Enter to activate this console`
+    // (busybox's `::askfirst:/bin/sh` default) — no openrc, no networking,
+    // no sshd. This file makes the fallback path also drive openrc, so the
+    // boot is recoverable even when the inittab path is broken.
+    //
+    // Not a substitute for /etc/inittab — busybox prefers inittab when it's
+    // readable. Not symlinked into any /etc/runlevels/ directory either,
+    // so openrc never invokes this file when running a runlevel; only
+    // busybox-init's fallback path can reach it.
+    let rcs_path = rootfs.join("etc/init.d/rcS");
+    std::fs::write(
+        &rcs_path,
+        "#!/bin/sh\n\
+         # busybox-init fallback: only invoked if /etc/inittab is unreadable.\n\
+         # Drives OpenRC through sysinit/boot/default so the system still comes\n\
+         # up. Output mirrored to /var/log/rcS-fallback.log for post-mortem.\n\
+         set -u\n\
+         LOG=/var/log/rcS-fallback.log\n\
+         mkdir -p /var/log\n\
+         {\n\
+         \techo \"=== rcS fallback fired @ $(date -u) ===\"\n\
+         \techo \"This file should NOT exist on a healthy boot - its presence means\"\n\
+         \techo \"busybox-init could not parse /etc/inittab and fell back to defaults.\"\n\
+         \t/sbin/openrc sysinit\n\
+         \t/sbin/openrc boot\n\
+         \t/sbin/openrc default\n\
+         } 2>&1 | tee -a \"$LOG\"\n",
+    ).with_context(|| format!("write {}", rcs_path.display()))?;
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&rcs_path, std::fs::Permissions::from_mode(0o755))
+        .context("chmod /etc/init.d/rcS 0755")?;
 
     // Sysctl hardening — kernel.dmesg_restrict / kptr_restrict (kernel address
     // leak prevention), rp_filter, ICMP redirect blocking, syncookies, ASLR.
@@ -957,9 +1238,15 @@ fn configure_via_chroot(
     // useless noise in /etc.
     let wants_nftables = all.iter().any(|p| p == "nftables");
     if wants_nftables {
-        let nft = crate::hardening::generate_nftables(
-            &crate::hardening::FirewallConfig::default(),
-        );
+        // Open UDP/123 (NTP) inbound when the operator turned on the chrony
+        // server. Without this carve-out the default-deny ruleset drops every
+        // client query at the gate and chronyd silently looks "not used" —
+        // operator sees clean logs but no client ever syncs.
+        let mut fw = crate::hardening::FirewallConfig::default();
+        if config.ntp.enable_server {
+            fw.additional_udp_ports.push(123);
+        }
+        let nft = crate::hardening::generate_nftables(&fw);
         write_file(rootfs, "etc/nftables.nft", &nft)?;
         // /etc/conf.d/nftables points the init script at our ruleset. Alpine's
         // nftables package ships /etc/conf.d/nftables with NFTABLES_CONF set
@@ -1044,6 +1331,44 @@ fn configure_via_chroot(
     const BASELINE_BOOT: &[&str] = &[
         "hostname", "modules", "sysctl", "hwclock", "swclock",
         "bootmisc", "syslog", "localmount", "urandom",
+        // `loopback` brings the lo interface up. The kernel auto-creates the
+        // /sys/class/net/lo device but leaves it administratively DOWN until
+        // userspace runs `ip link set lo up`. Without this service:
+        //   - sshd's ListenAddress 0.0.0.0 + :: still bind, but anything that
+        //     dials 127.0.0.1 internally (dbus over unix-socket-on-loopback,
+        //     chrony peer 127.0.0.1, podman API socket on 127.0.0.1) fails
+        //     with EHOSTUNREACH.
+        //   - `getent hosts localhost` returns no IPv4 hit because the
+        //     address isn't reachable; nss-files still maps the name but the
+        //     follow-up connect() bails.
+        //   - openrc's own service-status pings over loopback for some
+        //     daemons return false, marking services as "stopped" even when
+        //     the binary is running.
+        // alpine-baselayout used to ship this in the `boot` runlevel by
+        // default; recent versions expect openrc-init to add it but we run
+        // busybox-init via /etc/inittab. Add explicitly.
+        "loopback",
+        // `cgroups` mounts the cgroup v2 hierarchy at /sys/fs/cgroup. Required
+        // for podman rootless (subuid/subgid plumbing relies on it), for
+        // openrc cgroup-cleanup-on-stop, and for any service that uses
+        // `rc_cgroup_cleanup=YES` in conf.d. Missing → podman containers
+        // can't be created; symptom is "Error: cgroup v2 not enabled".
+        "cgroups",
+        // `klogd` reads kernel printk via /proc/kmsg and pipes it to syslog.
+        // Without it, `dmesg --follow` works but persistent kernel-log
+        // capture (oops, watchdog-timeout, hardware error) doesn't land in
+        // /var/log/messages — the only operator-visible record of a kernel
+        // panic before reboot is the serial console scrollback (lost the
+        // moment it scrolls past). syslog (busybox or rsyslog) is already in
+        // BASELINE_BOOT; klogd is its kernel-side feeder.
+        "klogd",
+        // `machine-id` generates /etc/machine-id on first boot if missing
+        // (firstboot.sh wipes it during image build for uniqueness). dbus,
+        // systemd-resolved-style nss helpers, and several init scripts read
+        // this file and either log a noisy warning or refuse to start when
+        // it's empty. Add to boot so it runs before any service that needs
+        // it (chronyd, dbus, sshd).
+        "machine-id",
         // `networking` lives in the `boot` runlevel on a stock Alpine install
         // (alpine-baselayout ships the symlink there). If we only put it in
         // `default` the result is one of two silent failures depending on which
@@ -1062,7 +1387,18 @@ fn configure_via_chroot(
         // either baselayout layout.
         "networking",
     ];
-    const BASELINE_DEFAULT: &[&str] = &["sshd"];
+    // `crond` runs scheduled jobs from /etc/crontabs/* and /etc/periodic/*.
+    // logrotate, mlocate-update, certbot renewals — all rely on it. Default
+    // alpine adds it in `default`; without it `apk add logrotate` looks
+    // like it succeeded but log rotation never runs and /var/log/messages
+    // grows until the rootfs partition fills.
+    //
+    // `dbus` is required by polkit, NetworkManager, podman+systemd-bridge
+    // semantics, and a number of GUI-adjacent packages. Even on a server
+    // image it costs ~2 MB and avoids "Failed to connect to system bus"
+    // errors from any operator-installed userland tool. Only enabled when
+    // the package is in the install set (BASELINE includes it).
+    const BASELINE_DEFAULT: &[&str] = &["sshd", "crond", "dbus"];
     for svc in &baseline_sysinit {
         run_in_chroot(rootfs, &format!("rc-update add '{}' sysinit", svc)).ok();
     }
@@ -1158,14 +1494,28 @@ fn configure_via_chroot(
     // idempotent and no-ops silently if the init script is missing, so it's
     // safe to try several without guarding on package presence — the only
     // side-effect of a miss is an extra noop rc-update invocation.
+    let mut time_svc_enabled: Option<&str> = None;
     for time_svc in &["chronyd", "ntpd", "openntpd"] {
         if all.iter().any(|p| p == "chrony" && *time_svc == "chronyd")
             || all.iter().any(|p| p == "busybox-openntpd" && *time_svc == "ntpd")
             || all.iter().any(|p| p == "openntpd" && *time_svc == "openntpd")
         {
             run_in_chroot(rootfs, &format!("rc-update add '{}' default", time_svc)).ok();
+            time_svc_enabled = Some(*time_svc);
             break;
         }
+    }
+
+    // Write chrony.conf when chrony is the chosen daemon and the operator
+    // hasn't opted out via [ntp] manage_config = false. Other daemons
+    // (busybox-openntpd, openntpd) are left with their stock configuration —
+    // their config syntax differs and the [ntp] settings here don't translate.
+    // The single chrony case covers >95 % of Alpine deployments and is the
+    // only path that supports server mode out of the box.
+    if time_svc_enabled == Some("chronyd") && config.ntp.manage_config {
+        crate::ntp::validate(&config.ntp).context("[ntp] configuration invalid")?;
+        let chrony_conf = crate::ntp::generate_chrony_conf(&config.ntp);
+        write_file(rootfs, "etc/chrony/chrony.conf", &chrony_conf)?;
     }
 
     // User-configured services
@@ -1386,6 +1736,107 @@ fn install_firstboot(rootfs: &Path) -> Result<()> {
     }
     std::os::unix::fs::symlink("/etc/init.d/firstboot", &link)
         .with_context(|| format!("symlink {}", link.display()))?;
+    Ok(())
+}
+
+// ── System-daemon user backstop (host-side) ──────────────────────────────────
+//
+// Ensures the small set of daemon users that Alpine's apk post-install hooks
+// are *supposed* to create but sometimes don't (qemu-aarch64 user-emulation
+// edge cases, output redirected to /dev/null hides errors). Each entry is
+// gated on the package that owns the daemon. Writes /etc/group, /etc/passwd,
+// /etc/shadow directly — same pattern as create_user_direct, no chroot
+// involved so qemu-emulation flakiness can't bite.
+//
+// UID/GID picks aim to match Alpine's de-facto values where they exist
+// (messagebus 81 is hardcoded in the dbus APKBUILD); otherwise pick a free
+// slot in the 100-199 range that the minirootfs leaves open. Idempotent —
+// each row is appended only if the name is absent.
+struct DaemonUser {
+    pkg: &'static str,        // package whose post-install owns this user
+    name: &'static str,
+    id: u32,                  // uid == gid; both unset → we set both
+    home: &'static str,
+    shell: &'static str,
+}
+
+const DAEMON_USERS: &[DaemonUser] = &[
+    // dbus messagebus — owns /run/dbus, the system bus socket dir.
+    DaemonUser { pkg: "dbus", name: "messagebus", id: 81,
+                 home: "/run/dbus", shell: "/sbin/nologin" },
+    // chrony / chronyd — drops privs from root after binding UDP/123.
+    DaemonUser { pkg: "chrony", name: "chrony", id: 102,
+                 home: "/var/lib/chrony", shell: "/sbin/nologin" },
+    // busybox klogd — reads /proc/kmsg, drops to klogd:klogd via OpenRC
+    // command_user. busybox-openrc ships the init script but the post-install
+    // hook for adding the user is unreliable under qemu emulation.
+    DaemonUser { pkg: "busybox-openrc", name: "klogd", id: 103,
+                 home: "/var/log", shell: "/sbin/nologin" },
+];
+
+fn ensure_system_users(rootfs: &Path, installed: &[String]) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let group_path = rootfs.join("etc/group");
+    let passwd_path = rootfs.join("etc/passwd");
+    let shadow_path = rootfs.join("etc/shadow");
+
+    let mut group = std::fs::read_to_string(&group_path).context("read etc/group")?;
+    let mut passwd = std::fs::read_to_string(&passwd_path).context("read etc/passwd")?;
+    let mut shadow = std::fs::read_to_string(&shadow_path).context("read etc/shadow")?;
+
+    let group_has = |g: &str, name: &str| {
+        g.lines().any(|l| l.split(':').next().unwrap_or("") == name)
+    };
+    let passwd_has = group_has;
+    let shadow_has = group_has;
+
+    let ensure_nl = |s: &mut String| {
+        if !s.is_empty() && !s.ends_with('\n') { s.push('\n'); }
+    };
+
+    let mut changed_group = false;
+    let mut changed_passwd = false;
+    let mut changed_shadow = false;
+
+    for du in DAEMON_USERS {
+        if !installed.iter().any(|p| p == du.pkg) {
+            continue;
+        }
+        if !group_has(&group, du.name) {
+            ensure_nl(&mut group);
+            group.push_str(&format!("{}:x:{}:\n", du.name, du.id));
+            changed_group = true;
+            log::info!("ensure_system_users: appended group '{}' (gid {})", du.name, du.id);
+        }
+        if !passwd_has(&passwd, du.name) {
+            ensure_nl(&mut passwd);
+            passwd.push_str(&format!(
+                "{}:x:{}:{}:{}:{}:{}\n",
+                du.name, du.id, du.id, du.name, du.home, du.shell
+            ));
+            changed_passwd = true;
+            log::info!("ensure_system_users: appended passwd '{}' (uid {})", du.name, du.id);
+        }
+        if !shadow_has(&shadow, du.name) {
+            ensure_nl(&mut shadow);
+            // `!` = locked password; daemon never logs in interactively.
+            shadow.push_str(&format!("{}:!::0:::::\n", du.name));
+            changed_shadow = true;
+        }
+    }
+
+    if changed_group {
+        std::fs::write(&group_path, &group).context("write etc/group")?;
+    }
+    if changed_passwd {
+        std::fs::write(&passwd_path, &passwd).context("write etc/passwd")?;
+    }
+    if changed_shadow {
+        std::fs::write(&shadow_path, &shadow).context("write etc/shadow")?;
+        std::fs::set_permissions(&shadow_path, std::fs::Permissions::from_mode(0o640))
+            .context("chmod etc/shadow 0640")?;
+    }
     Ok(())
 }
 
