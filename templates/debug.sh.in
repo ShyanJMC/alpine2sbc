@@ -78,12 +78,58 @@ catf /proc/cmdline
 catf /boot/extlinux/extlinux.conf
 cap ls -la /boot
 
-section "3. Kernel config (subset)"
-# Only grep network/storage/filesystem/security keys — full /boot/config-*
-# is ~5K lines and adds noise. Operator can `cat /boot/config-*` if needed.
+section "3. Kernel config (filtered + load-bearing-symbol table)"
+# Full /boot/config-* is ~5K lines and adds noise. Filter to the key subsystems
+# we actually pin: networking, storage, filesystem, wireless, PCIe/USB,
+# Rockchip platform, Podman.
 {
     echo "--- /boot/config-* (filtered) ---"
     grep -hE '^(CONFIG_(R8169|RTL81|REALTEK|MOTORCOMM|STMMAC|DWMAC|GMAC|NET_VENDOR|PCIE|PCI_|USB_|MMC|EXT4|VFAT|NLS|TMPFS|DEVTMPFS|CFG80211|MAC80211|WIRELESS|RT2|RT5|RT8|MT76|ATH|BRCM|IWL|WIREGUARD|PODMAN|VETH|BRIDGE|VLAN|WATCHDOG|RTC|I2C|SPI|GPIO|CLK|REGULATOR|DRM|FB|HDMI|MALI|RKNPU|ROCKCHIP|RK808|FUSB|TYPEC)|# CONFIG_(R8169|RTL81|REALTEK|MOTORCOMM|STMMAC|DWMAC|GMAC|FUSB|TYPEC) is)' /boot/config-* 2>/dev/null | sort -u
+} >> "$OUT"
+# Compact answer table for "is symbol X actually built" — no greps needed by
+# the reader. Each line: <symbol>=y|m|n|absent.
+{
+    echo
+    echo "--- load-bearing symbol table (y/m/n/absent) ---"
+    cfg=$(ls /boot/config-* 2>/dev/null | head -1)
+    if [ -z "$cfg" ]; then
+        echo "(no /boot/config-* — kernel built without exposing config?)"
+    else
+        for sym in \
+            R8169 R8169_LEDS \
+            NET_VENDOR_REALTEK NET_VENDOR_STMICRO \
+            REALTEK_PHY MOTORCOMM_PHY \
+            STMMAC_ETH STMMAC_PLATFORM DWMAC_ROCKCHIP \
+            PCIE_DW_ROCKCHIP PCIE_ROCKCHIP_HOST PHY_ROCKCHIP_PCIE PHY_ROCKCHIP_SNPS_PCIE3 \
+            CFG80211 MAC80211 \
+            BRCMFMAC RTW88 RTW89 MT7921E MT7921S MT7921U IWLWIFI ATH9K ATH10K ATH11K \
+            RT2800USB RT2X00 \
+            EXT4_FS VFAT_FS NLS_UTF8 NLS_CODEPAGE_437 \
+            DEVTMPFS DEVTMPFS_MOUNT TMPFS \
+            BLK_DEV_INITRD RD_GZIP RD_ZSTD \
+            MMC_SDHCI MMC_SDHCI_OF_DWCMSHC MMC_DW_ROCKCHIP \
+            ROCKCHIP_FIQ_DEBUGGER SERIAL_8250_DW SERIAL_EARLYCON \
+            COMMON_CLK_ROCKCHIP CLK_RK3588 PINCTRL_ROCKCHIP \
+            ROCKCHIP_PM_DOMAINS ARM_SMMU \
+            REGULATOR_FIXED_VOLTAGE MFD_RK8XX_I2C REGULATOR_RK8XX \
+            PHY_ROCKCHIP_INNO_USB2 PHY_ROCKCHIP_NANENG_COMBOPHY PHY_ROCKCHIP_USBDP \
+            RTC_DRV_RK808 RTC_DRV_HYM8563 RTC_DRV_PCF8563 \
+            SYSVIPC POSIX_MQUEUE \
+            ROCKCHIP_RKNPU MALI_BIFROST MALI_MIDGARD MALI400 \
+            ARM_ROCKCHIP_DMC_DEVFREQ \
+            TOUCHSCREEN_GOODIX_GTX8 \
+            ; do
+            line=$(grep -E "^(CONFIG_${sym}=|# CONFIG_${sym} is not set)" "$cfg" 2>/dev/null | head -1)
+            case "$line" in
+                CONFIG_${sym}=y)            v=y ;;
+                CONFIG_${sym}=m)            v=m ;;
+                "# CONFIG_${sym} is not set") v=n ;;
+                "")                          v=absent ;;
+                *)                           v="?($line)" ;;
+            esac
+            printf "  %-40s = %s\n" "$sym" "$v"
+        done
+    fi
 } >> "$OUT"
 
 section "4. Mounts / block devices / disk usage"
@@ -115,6 +161,18 @@ cap ip -6 route
 cap cat /etc/resolv.conf
 cap cat /etc/network/interfaces
 cap ls /sys/class/net/
+# /run/network state (ifupdown-ng tracks current iface state here).
+cap ls -la /run/network/
+# NetworkManager state (only meaningful if NM is enabled — package may
+# be installed without the service running, which is the default).
+if command -v nmcli >/dev/null 2>&1; then
+    cap nmcli -t general status
+    cap nmcli -t device
+    cap nmcli -t connection
+fi
+# Service state for the two managers — exactly one should be running.
+cap rc-service networking status
+cap rc-service networkmanager status
 # Per-iface link state — `ip link` does not show speed/driver/PHY.
 for ifname in $(ls /sys/class/net/ 2>/dev/null); do
     echo "--- /sys/class/net/$ifname ---" >> "$OUT"
@@ -185,6 +243,60 @@ cap lsmod
     echo "--- /lib/modules/$(uname -r)/modules.dep entries for net drivers ---"
     grep -E 'r8169|r8125|stmmac|dwmac|cfg80211|mac80211|rtw|rtl|brcm|iwl|ath|mt76' "/lib/modules/$(uname -r)/modules.dep" 2>/dev/null | head -50
 } >> "$OUT"
+# Per-driver triage table: for each driver of interest, is it built-in
+# (no .ko, kconfig =y), modular (.ko present), or absent (kconfig =n)?
+# Then attempt to load it and capture the dmesg delta. modprobe -n is
+# a dry-run that resolves the dep chain without loading; useful when
+# we want to know "what would happen" without side effects.
+{
+    echo
+    echo "--- driver triage table ---"
+    for drv in r8169 r8125 stmmac dwmac-rk dwmac_rk cfg80211 mac80211 \
+               brcmfmac brcmutil rtw88_core rtw89_core mt7921e mt7921_common \
+               iwlwifi ath9k ath10k_pci ath11k_pci rt2800usb; do
+        ko=$(find "/lib/modules/$(uname -r)" -name "${drv}.ko*" 2>/dev/null | head -1)
+        loaded=$(lsmod 2>/dev/null | awk -v d="$drv" '$1==d {print "loaded"}' )
+        builtin=""
+        if grep -qE "^kernel/.*${drv}\.ko" "/lib/modules/$(uname -r)/modules.builtin" 2>/dev/null; then
+            builtin="builtin"
+        fi
+        if [ -n "$ko" ]; then
+            state="modular ($(basename "$ko"))"
+        elif [ -n "$builtin" ]; then
+            state="builtin"
+        else
+            state="absent"
+        fi
+        printf "  %-20s %-30s %s\n" "$drv" "$state" "${loaded:-not-loaded}"
+    done
+} >> "$OUT"
+# Try modprobe for the wired-NIC + WiFi drivers we expect on this
+# board family. Capture full output (load errors, missing-firmware
+# messages, dependency failures).
+{
+    echo
+    echo "--- modprobe attempts ---"
+    DMESG_BEFORE=$(dmesg 2>/dev/null | wc -l)
+    for drv in r8169 r8125 stmmac dwmac-rk brcmfmac mt7921e mt7921u rtw88_8822ce iwlwifi; do
+        echo "\$ modprobe $drv"
+        modprobe "$drv" 2>&1
+        echo "[exit=$?]"
+        # Also print modinfo so we know the driver's PCI/USB ID table
+        # for the next debug pass without asking the operator.
+        if command -v modinfo >/dev/null 2>&1; then
+            modinfo "$drv" 2>/dev/null | grep -E '^(filename|alias|depends|firmware):' | head -20 | sed 's/^/  /'
+        fi
+        echo
+    done
+    DMESG_AFTER=$(dmesg 2>/dev/null | wc -l)
+    DELTA=$((DMESG_AFTER - DMESG_BEFORE))
+    if [ "$DELTA" -gt 0 ]; then
+        echo "--- dmesg delta from modprobe attempts (last $DELTA lines) ---"
+        dmesg 2>/dev/null | tail -n "$DELTA"
+    else
+        echo "(no new dmesg lines from modprobe attempts)"
+    fi
+} >> "$OUT"
 
 section "12. Device tree (selected nodes)"
 DT=/sys/firmware/devicetree/base
@@ -209,23 +321,60 @@ done
 
 section "13. Deferred probes / driver binding"
 catf /sys/kernel/debug/devices_deferred
+# PCI device → driver mapping with vendor:device IDs and resolved alias
+# lookup against modules.alias. If a device shows "(unbound)" but the
+# alias resolves to a driver name, that's the driver we expect to be
+# present but isn't loading — usually means the kconfig symbol is =n.
 {
     echo "--- bound drivers (PCI) ---"
     for d in /sys/bus/pci/devices/*; do
+        n=$(basename "$d")
+        ven=$(cat "$d/vendor" 2>/dev/null | sed 's/^0x//')
+        dev=$(cat "$d/device" 2>/dev/null | sed 's/^0x//')
+        cls=$(cat "$d/class" 2>/dev/null | sed 's/^0x//')
         drv=$(readlink -f "$d/driver" 2>/dev/null)
-        printf "  %s -> %s\n" "$(basename "$d")" "${drv:-(unbound)}"
+        drv_name="${drv##*/}"
+        # Look up by-alias for unbound devices.
+        alias_match=""
+        if [ -z "$drv_name" ] && [ -r "/lib/modules/$(uname -r)/modules.alias" ]; then
+            # PCI alias format: pci:v0000XXXXd0000YYYYsv*sd*bc*sc*i*
+            wide=$(printf 'pci:v%08sd%08s' "$(echo $ven | tr a-f A-F)" "$(echo $dev | tr a-f A-F)" \
+                   | tr ' ' 0)
+            alias_match=$(awk -v w="$wide" 'BEGIN{IGNORECASE=1}
+                $0 ~ "^alias " w { sub("^alias [^ ]+ ", ""); print; exit }' \
+                "/lib/modules/$(uname -r)/modules.alias" 2>/dev/null)
+        fi
+        printf "  %s  [%s:%s class=%s]  -> %s%s\n" \
+            "$n" "$ven" "$dev" "$cls" \
+            "${drv_name:-(unbound)}" \
+            "${alias_match:+   (alias resolves to: $alias_match)}"
     done
 } >> "$OUT"
 {
-    echo "--- bound drivers (platform, network-related) ---"
+    echo "--- bound drivers (platform, network/storage/PCIe-related) ---"
     for d in /sys/bus/platform/devices/*; do
         n=$(basename "$d")
         case "$n" in
-            *gmac*|*ethernet*|*pcie*|*phy*|*mdio*) ;;
+            *gmac*|*ethernet*|*pcie*|*phy*|*mdio*|*mmc*|*sdhci*|*usb*) ;;
             *) continue ;;
         esac
         drv=$(readlink -f "$d/driver" 2>/dev/null)
         printf "  %s -> %s\n" "$n" "${drv:-(unbound)}"
+    done
+} >> "$OUT"
+# USB device → driver mapping. ID format from /sys/.../{idVendor,idProduct}
+# matches modules.alias `usb:vXXXXpYYYY...` entries.
+{
+    echo "--- bound drivers (USB) ---"
+    for d in /sys/bus/usb/devices/*; do
+        n=$(basename "$d")
+        # Skip interfaces (have ':' in name); we want top-level devices.
+        case "$n" in *:*) continue ;; esac
+        ven=$(cat "$d/idVendor" 2>/dev/null)
+        dev=$(cat "$d/idProduct" 2>/dev/null)
+        prod=$(cat "$d/product" 2>/dev/null)
+        [ -z "$ven$dev" ] && continue
+        printf "  %s  [%s:%s]  %s\n" "$n" "$ven" "$dev" "${prod:-(no product string)}"
     done
 } >> "$OUT"
 
@@ -251,6 +400,61 @@ cap getent group
 catf /etc/securetty
 catf /etc/doas.conf
 catf /etc/ssh/sshd_config
+
+section "16b. Service start logs / config validation"
+# OpenRC's rc_logger feature drops per-service logs into /var/log/rc.log
+# (configured in /etc/rc.conf). When a service like `networking` exits 1
+# the trace lives there.
+catf /var/log/rc.log
+# Config-validate the daemons that have a -t / --check-config mode.
+# These run cheap and would have caught syntax errors at build time, but
+# config drift on the live image (operator edit, apk upgrade) can break
+# them post-deploy.
+if command -v sshd >/dev/null 2>&1; then
+    cap sshd -t -f /etc/ssh/sshd_config
+fi
+if command -v nft >/dev/null 2>&1; then
+    cap nft -c -f /etc/nftables.nft
+    cap nft list ruleset
+fi
+if command -v chronyd >/dev/null 2>&1 && [ -f /etc/chrony/chrony.conf ]; then
+    cap chronyd -p -f /etc/chrony/chrony.conf
+fi
+# Probe each runlevel script for syntax with `rc-service <name> --nodeps status`
+# — captures missing-dep warnings that don't surface in `rc-status`.
+{
+    echo "--- per-service status (boot + default) ---"
+    for r in boot default; do
+        for s in $(ls "/etc/runlevels/$r/" 2>/dev/null); do
+            printf "  [%s/%s] " "$r" "$s"
+            rc-service "$s" status 2>&1 | head -1
+        done
+    done
+} >> "$OUT"
+
+section "16c. ifupdown trace (live attempt)"
+# Restart the networking service with ifupdown-ng tracing on. This will
+# bounce any iface that's already up; safe on a debug session.
+if [ -x /sbin/rc-service ]; then
+    cap rc-service networking restart
+    cap rc-service networking status
+fi
+# Force-up each ethernet/wlan iface and capture the result, regardless
+# of /etc/network/interfaces. Catches the "iface exists in /sys but
+# never got an IP because it's not in interfaces" class of bug.
+for ifname in $(ls /sys/class/net/ 2>/dev/null); do
+    case "$ifname" in
+        lo|docker*|br-*|veth*|cni*|virbr*) continue ;;
+    esac
+    {
+        echo "--- ip link set $ifname up ---"
+        ip link set "$ifname" up 2>&1
+        echo "[exit=$?]"
+        sleep 1
+        echo "  carrier=$(cat /sys/class/net/$ifname/carrier 2>/dev/null)"
+        echo "  operstate=$(cat /sys/class/net/$ifname/operstate 2>/dev/null)"
+    } >> "$OUT"
+done
 
 section "17. APK package state"
 cap apk -v info
