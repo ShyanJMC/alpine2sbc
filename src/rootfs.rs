@@ -997,12 +997,15 @@ fn configure_via_chroot(
         // Mandatory for diagnosing 2.5GbE flakiness on RTL8125 (which has a
         // notorious EEE/ASPM interaction). ~250 KiB.
         "ethtool",
-        // NetworkManager + nmtui curses UI + WiFi backend. NOT auto-enabled
-        // (operator runs `rc-update add networkmanager default && rc-update
-        // del networking boot` to switch). ifupdown-ng stays in BASELINE_BOOT
-        // so first boot has DHCP via /etc/network/interfaces; NM is opt-in.
-        // Two managers on the same interface fight over carrier/IP — never
-        // enable both at once.
+        // NetworkManager + nmtui curses UI + WiFi backend. NM is the
+        // default network manager on this image — registered in
+        // BASELINE_DEFAULT (see configure_runlevels). ifupdown-ng is
+        // installed (the package above is needed for /etc/init.d/networking
+        // to exist as an *option*) but NOT enabled in any runlevel. Running
+        // both managers on the same iface produces flapping carrier and
+        // unpredictable IPs — never enable both at once. To revert to
+        // ifupdown-ng on a deployed image: `doas rc-update add networking
+        // boot && doas rc-update del networkmanager default && doas reboot`.
         "networkmanager",
         "networkmanager-tui",
         "networkmanager-wifi",
@@ -1405,23 +1408,15 @@ fn configure_via_chroot(
         // it's empty. Add to boot so it runs before any service that needs
         // it (chronyd, dbus, sshd).
         "machine-id",
-        // `networking` lives in the `boot` runlevel on a stock Alpine install
-        // (alpine-baselayout ships the symlink there). If we only put it in
-        // `default` the result is one of two silent failures depending on which
-        // baselayout version is pulled:
-        //   (a) `networking` ends up in BOTH `boot` and `default` → rc-service
-        //       runs it twice, the second invocation prints "WARNING: networking
-        //       has already been started" but also tears interfaces down and
-        //       brings them back up mid-boot if a dependency restarts, which
-        //       racewise breaks firstboot's resize (findmnt / lsblk probes
-        //       an interface-change udev burst and loses the rootfs PKNAME).
-        //   (b) `networking` is in `default` only → it starts AFTER sshd in the
-        //       same runlevel (OpenRC parallel=NO still allows alpha ordering)
-        //       and sshd's `need net` ends up waiting on a stale lo-only state,
-        //       first connection rejected until the next rc-service cycle.
-        // Adding to `boot` (rc-update is idempotent) keeps us compatible with
-        // either baselayout layout.
-        "networking",
+        // NetworkManager is the default network manager on this image (see
+        // BASELINE_DEFAULT below). The legacy `networking` (ifupdown-ng) init
+        // script is intentionally NOT enabled in any runlevel — running both
+        // managers on the same iface produces flapping carrier and
+        // unpredictable IP/DNS state. /etc/network/interfaces still exists
+        // (generate_interfaces() writes it) but only as a reference; NM
+        // ignores it by default. To revert to ifupdown-ng on a deployed
+        // image: `doas rc-update add networking boot && doas rc-update del
+        // networkmanager default && doas reboot`.
     ];
     // `crond` runs scheduled jobs from /etc/crontabs/* and /etc/periodic/*.
     // logrotate, mlocate-update, certbot renewals — all rely on it. Default
@@ -1434,7 +1429,18 @@ fn configure_via_chroot(
     // image it costs ~2 MB and avoids "Failed to connect to system bus"
     // errors from any operator-installed userland tool. Only enabled when
     // the package is in the install set (BASELINE includes it).
-    const BASELINE_DEFAULT: &[&str] = &["sshd", "crond", "dbus"];
+    // NetworkManager is in `default`, NOT `boot`. NM hard-depends on dbus
+    // (in this same runlevel) and on udev (sysinit) being fully settled —
+    // putting it in `boot` would race against udev-trigger and the iface
+    // it tries to manage might not exist yet. `default` runs after `boot`
+    // completes, so udev coldplug is done and dbus is up.
+    //
+    // sshd's `need net` is satisfied by NM the moment it brings up the
+    // first managed iface (default config: every wired NIC gets DHCP
+    // auto-connect on first carrier). On a board with no Ethernet plugged
+    // in, sshd waits up to its dep-timeout (~30s) then starts anyway —
+    // matches ifupdown-ng's behavior.
+    const BASELINE_DEFAULT: &[&str] = &["sshd", "crond", "dbus", "networkmanager"];
     for svc in &baseline_sysinit {
         run_in_chroot(rootfs, &format!("rc-update add '{}' sysinit", svc)).ok();
     }
