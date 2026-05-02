@@ -503,6 +503,20 @@ fn write_inittab(rootfs: &Path, console: &str, extra_cmdline: &str) -> Result<()
          #             completes before init proceeds.\n\
          #\n\
          # Sentinel + trace: see write_inittab() in src/rootfs.rs for the why.\n\
+         #\n\
+         # Early-mount line MUST run before anything that writes to disk. Alpine's\n\
+         # initramfs-init mounts / read-only and expects OpenRC's localmount\n\
+         # (boot runlevel) to remount rw. We use busybox /sbin/init (Alpine has\n\
+         # no /sbin/openrc-init binary), and busybox-init does not mount /run,\n\
+         # /proc, /sys, /dev on its own. So we do it here, in this exact order:\n\
+         #   1. remount,rw /              -> sentinel + trace + openrc /run/openrc all writable\n\
+         #   2. tmpfs on /run             -> openrc creates /run/openrc/{deptree,depconfig}\n\
+         #   3. proc/sysfs/devtmpfs       -> idempotent: kernel mounts devtmpfs when\n\
+         #                                  CONFIG_DEVTMPFS_MOUNT=y, but proc/sys are\n\
+         #                                  not auto-mounted. Use `mountpoint -q` to\n\
+         #                                  skip when already mounted (kernel + initramfs\n\
+         #                                  may have done it).\n\
+         ::sysinit:/bin/sh -c 'mount -o remount,rw / 2>/dev/null; mountpoint -q /run || mount -t tmpfs -o rw,nosuid,nodev,mode=755,size=10% tmpfs /run; mountpoint -q /proc || mount -t proc -o rw,nosuid,nodev,noexec proc /proc; mountpoint -q /sys || mount -t sysfs -o rw,nosuid,nodev,noexec sysfs /sys; mountpoint -q /dev || mount -t devtmpfs -o rw,nosuid devtmpfs /dev'\n\
          ::sysinit:/bin/sh -c 'mkdir -p /var/log; date -u > /var/log/inittab-fired'\n\
          ::sysinit:/bin/sh -c 'echo \"=== sysinit @ $(date -u) ===\" >> /var/log/openrc-trace.log; /sbin/openrc sysinit >> /var/log/openrc-trace.log 2>&1; echo \"sysinit rc=$?\" >> /var/log/openrc-trace.log'\n\
          ::wait:/bin/sh -c 'echo \"=== boot @ $(date -u) ===\" >> /var/log/openrc-trace.log; /sbin/openrc boot >> /var/log/openrc-trace.log 2>&1; echo \"boot rc=$?\" >> /var/log/openrc-trace.log'\n\
