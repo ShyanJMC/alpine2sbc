@@ -157,23 +157,29 @@ fn verify_boot_chain(rootfs: &Path, r: &mut VerifyReport) {
         }
     }
 
-    // inittab must drive openrc through all three runlevels. Lines are matched
-    // after trim() to ignore optional indentation / surrounding whitespace.
+    // inittab must drive openrc through all three runlevels. Match by action
+    // keyword + `openrc <runlevel>` substring so both the stock form
+    // (`::sysinit:/sbin/openrc sysinit`) and our traced wrapper
+    // (`::sysinit:/bin/sh -c '... /sbin/openrc sysinit ...'`) are accepted.
     let inittab = rootfs.join("etc/inittab");
     if let Ok(content) = std::fs::read_to_string(&inittab) {
-        let needed: &[(&str, &str)] = &[
-            ("::sysinit:/sbin/openrc sysinit", "openrc sysinit runlevel"),
-            ("::wait:/sbin/openrc boot",       "openrc boot runlevel"),
-            ("::wait:/sbin/openrc default",    "openrc default runlevel"),
+        let needed: &[(&str, &str, &str)] = &[
+            ("::sysinit:", "openrc sysinit", "openrc sysinit runlevel"),
+            ("::wait:",    "openrc boot",    "openrc boot runlevel"),
+            ("::wait:",    "openrc default", "openrc default runlevel"),
         ];
-        for (line, label) in needed {
-            let present = content.lines().any(|l| l.trim() == *line);
+        for (action, invocation, label) in needed {
+            let present = content
+                .lines()
+                .map(|l| l.trim())
+                .filter(|l| !l.starts_with('#'))
+                .any(|l| l.starts_with(action) && l.contains(invocation));
             if !present {
                 r.error(format!(
-                    "/etc/inittab missing line for {} (`{}`) — \
+                    "/etc/inittab missing line for {} (action `{}`, must invoke `{}`) — \
                      busybox-init will fall back to its hardcoded default \
                      (no openrc, no networking, no sshd)",
-                    label, line
+                    label, action, invocation
                 ));
             }
         }
