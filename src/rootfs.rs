@@ -1564,6 +1564,7 @@ fn configure_via_chroot(
     // Image partitions are fixed-size; without this the rootfs stays at build size
     // when flashed to a larger medium and eventually fills up.
     install_firstboot(rootfs)?;
+    install_debug_script(rootfs)?;
 
     // Boot log persistence: every boot, snapshot dmesg into /boot/log/ and drain
     // any pstore panic dumps left over from the previous boot. Board-agnostic;
@@ -1772,6 +1773,29 @@ fn install_firstboot(rootfs: &Path) -> Result<()> {
     }
     std::os::unix::fs::symlink("/etc/init.d/firstboot", &link)
         .with_context(|| format!("symlink {}", link.display()))?;
+    Ok(())
+}
+
+/// Install /usr/local/sbin/debug.sh — comprehensive diagnostic dumper.
+///
+/// Reads templates/debug.sh.in verbatim (no Mustache substitution: the script
+/// is shell, not a template) and writes it into the rootfs at 0755. The
+/// script self-elevates via doas/sudo if not run as root. Output lands at
+/// /info_debug.txt — one place an operator (or remote helper) can grab to
+/// see kernel cmdline, dmesg, mount state, network state, OpenRC state, DT
+/// status, deferred probes, module state, firstboot trace, and apk listing
+/// in a single file. ~200-500 KiB.
+fn install_debug_script(rootfs: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let body = std::fs::read_to_string("templates/debug.sh.in")
+        .context("read templates/debug.sh.in")?;
+    let dst = rootfs.join("usr/local/sbin/debug.sh");
+    if let Some(p) = dst.parent() {
+        std::fs::create_dir_all(p)?;
+    }
+    std::fs::write(&dst, body).with_context(|| format!("write {}", dst.display()))?;
+    std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755))
+        .with_context(|| format!("chmod 0755 {}", dst.display()))?;
     Ok(())
 }
 

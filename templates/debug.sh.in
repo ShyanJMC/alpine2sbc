@@ -1,0 +1,278 @@
+#!/bin/sh
+# debug.sh — alpine2sbc diagnostic dump
+#
+# Saves a full system snapshot to /info_debug.txt for offline triage.
+# Run as root (uses doas auto-elevation if available). Captures kernel
+# config, dmesg, mounts, network state, OpenRC state, DT info, module
+# state, and recent log files. ~200-500 KiB output, fits in pastebin.
+#
+# Usage:  doas /usr/local/sbin/debug.sh
+#         (or: ssh admin@<board> 'doas /usr/local/sbin/debug.sh && cat /info_debug.txt')
+
+set -u
+
+OUT=/info_debug.txt
+
+# Auto-elevate if not root.
+if [ "$(id -u)" -ne 0 ]; then
+    if command -v doas >/dev/null 2>&1; then
+        exec doas "$0" "$@"
+    elif command -v sudo >/dev/null 2>&1; then
+        exec sudo "$0" "$@"
+    else
+        echo "debug.sh: must run as root (no doas/sudo found)" >&2
+        exit 1
+    fi
+fi
+
+# Truncate target.
+: > "$OUT"
+
+section() {
+    {
+        echo
+        echo "================================================================"
+        echo "== $1"
+        echo "================================================================"
+    } >> "$OUT"
+}
+
+# Run a command, capture stdout+stderr, swallow non-zero exit so a missing
+# tool (e.g. lspci on a board without pciutils) does not abort the script.
+cap() {
+    {
+        echo "\$ $*"
+        "$@" 2>&1
+        echo "[exit=$?]"
+    } >> "$OUT"
+}
+
+# Cat a file with a header. Skip silently when the file is missing — we
+# still print the header so the operator sees we considered it.
+catf() {
+    {
+        echo "--- $1 ---"
+        if [ -r "$1" ]; then
+            cat "$1"
+        else
+            echo "(absent or unreadable)"
+        fi
+    } >> "$OUT"
+}
+
+{
+    echo "alpine2sbc debug dump"
+    echo "generated: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "host:      $(hostname 2>/dev/null || cat /etc/hostname 2>/dev/null)"
+    echo "uptime:    $(uptime 2>/dev/null)"
+} >> "$OUT"
+
+section "1. Identity"
+cap uname -a
+catf /etc/os-release
+catf /etc/alpine-release
+catf /proc/version
+
+section "2. Boot / kernel cmdline"
+catf /proc/cmdline
+catf /boot/extlinux/extlinux.conf
+cap ls -la /boot
+
+section "3. Kernel config (subset)"
+# Only grep network/storage/filesystem/security keys — full /boot/config-*
+# is ~5K lines and adds noise. Operator can `cat /boot/config-*` if needed.
+{
+    echo "--- /boot/config-* (filtered) ---"
+    grep -hE '^(CONFIG_(R8169|RTL81|REALTEK|MOTORCOMM|STMMAC|DWMAC|GMAC|NET_VENDOR|PCIE|PCI_|USB_|MMC|EXT4|VFAT|NLS|TMPFS|DEVTMPFS|CFG80211|MAC80211|WIRELESS|RT2|RT5|RT8|MT76|ATH|BRCM|IWL|WIREGUARD|PODMAN|VETH|BRIDGE|VLAN|WATCHDOG|RTC|I2C|SPI|GPIO|CLK|REGULATOR|DRM|FB|HDMI|MALI|RKNPU|ROCKCHIP|RK808|FUSB|TYPEC)|# CONFIG_(R8169|RTL81|REALTEK|MOTORCOMM|STMMAC|DWMAC|GMAC|FUSB|TYPEC) is)' /boot/config-* 2>/dev/null | sort -u
+} >> "$OUT"
+
+section "4. Mounts / block devices / disk usage"
+cap mount
+cap df -h
+cap lsblk
+cap cat /proc/mounts
+cap cat /etc/fstab
+# Per-partition free inodes — helps spot rootfs-full-of-inodes class bugs.
+cap df -i
+
+section "5. dmesg (full + filtered slices)"
+cap dmesg
+{
+    echo "--- dmesg | grep -iE 'error|fail|warn|panic|oops|corrupt|denied' ---"
+    dmesg 2>/dev/null | grep -iE 'error|fail|warn|panic|oops|corrupt|denied' || echo "(no matches)"
+} >> "$OUT"
+{
+    echo "--- dmesg | grep -iE 'eth|gmac|stmmac|r816|r812|rtl|phy|carrier|wlan|wifi|cfg80211|mac80211' ---"
+    dmesg 2>/dev/null | grep -iE 'eth|gmac|stmmac|r816|r812|rtl|phy|carrier|wlan|wifi|cfg80211|mac80211' || echo "(no matches)"
+} >> "$OUT"
+
+section "6. Network state"
+cap ip addr
+cap ip -6 addr
+cap ip link
+cap ip route
+cap ip -6 route
+cap cat /etc/resolv.conf
+cap cat /etc/network/interfaces
+cap ls /sys/class/net/
+# Per-iface link state — `ip link` does not show speed/driver/PHY.
+for ifname in $(ls /sys/class/net/ 2>/dev/null); do
+    echo "--- /sys/class/net/$ifname ---" >> "$OUT"
+    for f in operstate carrier address speed mtu type uevent; do
+        if [ -r "/sys/class/net/$ifname/$f" ]; then
+            printf "  %-12s = %s\n" "$f" "$(cat /sys/class/net/$ifname/$f 2>/dev/null)" >> "$OUT"
+        fi
+    done
+    if command -v ethtool >/dev/null 2>&1; then
+        echo "  ethtool -i:" >> "$OUT"
+        ethtool -i "$ifname" 2>&1 | sed 's/^/    /' >> "$OUT"
+    fi
+done
+
+section "7. PCI / USB enumeration"
+cap ls /sys/bus/pci/devices/
+if command -v lspci >/dev/null 2>&1; then
+    cap lspci -nn
+    cap lspci -tv
+else
+    echo "(lspci not installed — pciutils package missing)" >> "$OUT"
+fi
+if command -v lsusb >/dev/null 2>&1; then
+    cap lsusb -t
+    cap lsusb -v
+else
+    echo "(lsusb not installed — usbutils package missing)" >> "$OUT"
+fi
+
+section "8. WiFi state (if any)"
+if command -v iw >/dev/null 2>&1; then
+    cap iw dev
+    cap iw reg get
+    cap iw phy
+else
+    echo "(iw not installed)" >> "$OUT"
+fi
+catf /etc/wpa_supplicant/wpa_supplicant.conf
+cap ls /sys/class/ieee80211/
+
+section "9. OpenRC / service state"
+cap rc-status -a
+cap rc-status -l
+{
+    echo "--- runlevel symlinks ---"
+    for r in sysinit boot default; do
+        echo "/etc/runlevels/$r:"
+        ls -la "/etc/runlevels/$r/" 2>/dev/null | sed 's/^/  /'
+    done
+} >> "$OUT"
+catf /etc/inittab
+cap ps -ef
+
+section "10. Boot trace + sentinels"
+cap ls -la /var/log/inittab-fired /var/log/openrc-trace.log /var/log/firstboot.log /boot/firstboot.log
+catf /var/log/inittab-fired
+catf /var/log/openrc-trace.log
+catf /var/log/firstboot.log
+catf /var/log/messages
+
+section "11. Modules"
+cap lsmod
+{
+    echo "--- /lib/modules/$(uname -r)/kernel/drivers/net/ tree ---"
+    find "/lib/modules/$(uname -r)/kernel/drivers/net" -maxdepth 4 -name '*.ko*' 2>/dev/null | sort
+} >> "$OUT"
+{
+    echo "--- /lib/modules/$(uname -r)/modules.dep entries for net drivers ---"
+    grep -E 'r8169|r8125|stmmac|dwmac|cfg80211|mac80211|rtw|rtl|brcm|iwl|ath|mt76' "/lib/modules/$(uname -r)/modules.dep" 2>/dev/null | head -50
+} >> "$OUT"
+
+section "12. Device tree (selected nodes)"
+DT=/sys/firmware/devicetree/base
+{
+    echo "--- $DT/model + compatible ---"
+    if [ -r "$DT/model" ]; then tr -d '\0' < "$DT/model"; echo; fi
+    if [ -r "$DT/compatible" ]; then tr '\0' '\n' < "$DT/compatible"; fi
+} >> "$OUT"
+for node in $(find $DT -maxdepth 2 \( -name 'ethernet*' -o -name 'gmac*' -o -name 'pcie*' -o -name 'usb@*' -o -name 'i2c@*' \) 2>/dev/null); do
+    {
+        echo "--- $node ---"
+        if [ -r "$node/status" ]; then
+            printf "  status = "
+            tr -d '\0' < "$node/status"; echo
+        fi
+        if [ -r "$node/compatible" ]; then
+            echo "  compatible:"
+            tr '\0' '\n' < "$node/compatible" | sed 's/^/    /'
+        fi
+    } >> "$OUT"
+done
+
+section "13. Deferred probes / driver binding"
+catf /sys/kernel/debug/devices_deferred
+{
+    echo "--- bound drivers (PCI) ---"
+    for d in /sys/bus/pci/devices/*; do
+        drv=$(readlink -f "$d/driver" 2>/dev/null)
+        printf "  %s -> %s\n" "$(basename "$d")" "${drv:-(unbound)}"
+    done
+} >> "$OUT"
+{
+    echo "--- bound drivers (platform, network-related) ---"
+    for d in /sys/bus/platform/devices/*; do
+        n=$(basename "$d")
+        case "$n" in
+            *gmac*|*ethernet*|*pcie*|*phy*|*mdio*) ;;
+            *) continue ;;
+        esac
+        drv=$(readlink -f "$d/driver" 2>/dev/null)
+        printf "  %s -> %s\n" "$n" "${drv:-(unbound)}"
+    done
+} >> "$OUT"
+
+section "14. Firmware load attempts"
+cap ls -la /lib/firmware
+{
+    echo "--- dmesg | grep -iE 'firmware|regulatory' ---"
+    dmesg 2>/dev/null | grep -iE 'firmware|regulatory' || echo "(no matches)"
+} >> "$OUT"
+
+section "15. Resource snapshot"
+cap free -m
+cap cat /proc/meminfo
+cap cat /proc/cpuinfo
+cap cat /proc/loadavg
+cap top -b -n 1
+cap cat /proc/interrupts
+
+section "16. Security / users"
+cap id
+cap getent passwd
+cap getent group
+catf /etc/securetty
+catf /etc/doas.conf
+catf /etc/ssh/sshd_config
+
+section "17. APK package state"
+cap apk -v info
+{
+    echo "--- packages installed (count + list) ---"
+    apk -v info 2>/dev/null | wc -l
+    apk -v info 2>/dev/null | sort
+} >> "$OUT"
+
+section "18. Build provenance"
+catf /etc/build.lock
+catf /boot/build.lock
+
+# Final size + permissions hint.
+{
+    echo
+    echo "================================================================"
+    echo "== Done"
+    echo "================================================================"
+    echo "Output: $OUT"
+    echo "Size:   $(wc -c < "$OUT") bytes"
+    echo "MD5:    $(md5sum "$OUT" 2>/dev/null | awk '{print $1}')"
+} >> "$OUT"
+
+echo "debug.sh: wrote $OUT ($(wc -c < "$OUT") bytes)"
