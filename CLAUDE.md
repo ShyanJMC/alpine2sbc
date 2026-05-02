@@ -257,11 +257,12 @@ After every code change — bug fix OR new feature — you MUST tell the user **
 | Situation | Run | Why |
 |---|---|---|
 | Edited code in phases 5 (rootfs) or 6 (image), or anywhere consumed only by them | `build` | Chroot is reused (kernel + uboot already built — big time saver); rootfs + image regenerate. `--resume` would skip the very phase you fixed because `.state.toml` still says it's done. |
-| Edited kernel build (`src/kernel.rs`, fragment files, `boards/<board>/boot/*.config`, defconfig change) | `build -d` | Stale `.config` / `.ko` / object files inside `build/chroot/build/kernel-src` will silently mask the change. `-d` nukes the chroot so the kernel rebuilds from a clean tree. |
-| Edited U-Boot build (`src/uboot.rs`, U-Boot version pin, rkbin URL) | `build -d` | Same reason — U-Boot tree lives inside the chroot. |
+| Edited kernel fragment (`boards/<board>/boot/*.config`) or `boards/<board>/boot/ramoops-overlay.dts` only | `build` | KBuild's `fixdep` rebuilds only objects whose `CONFIG_*` deps changed. `prepare_kernel` wipes `/build/kernel-modules/` before every `modules_install` so a `=m`→`=n` flip cannot leak an orphan `.ko` into the tarball. Reuses the kernel-src clone (big time saver). |
+| Edited `src/kernel.rs` build flow itself, kernel branch / source URL, or defconfig name | `build -d` | The kernel-src tree was cloned against the OLD branch/source; KBuild can't migrate. `-d` reclones into a clean chroot. |
+| Edited U-Boot build (`src/uboot.rs`, U-Boot version pin, rkbin URL) | `build -d` | U-Boot tree lives inside the chroot and there is no equivalent `modules_install` cleanup yet. |
 | Edited host-side code only (validation, CLI, logging, hooks, docgen) and previous build was interrupted mid-phase | `build --resume` | State machine resumes from the last incomplete phase; no rework. Only safe when the change does NOT alter any phase output. |
 | Edited config-parsing / inheritance / variants | `build` (or `build -d` if chroot was set up against the old schema) | `--resume` will likely abort with "config hash changed". |
-| Defconfig fragment OR board.toml partition layout change | `build -d --clean` | Touches everything downstream — kernel, U-Boot offsets, rootfs paths. Don't risk a stale chroot. |
+| `board.toml` partition layout change | `build -d --clean` | Touches everything downstream — kernel offsets, U-Boot offsets, rootfs paths. Don't risk a stale chroot. |
 
 Format the guidance line at the END of the assistant turn, after the diff/summary. One line each. Example:
 

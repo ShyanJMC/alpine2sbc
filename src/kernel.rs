@@ -241,8 +241,26 @@ fn build_kernel(
     )
     .context("Kernel build failed")?;
 
-    // 6. Install modules into a staging dir, then tar them up
+    // 6. Install modules into a staging dir, then tar them up.
+    //
+    // Wipe the staging dir BEFORE modules_install. `make modules_install`
+    // writes new .ko files into INSTALL_MOD_PATH but does NOT remove
+    // orphans from a prior run. If a fragment edit flips a module from
+    // =m to =n (or =m to =y), the new build emits no .ko for that driver,
+    // but the prior .ko is still in /build/kernel-modules/, gets tarred,
+    // installed into the rootfs, and either:
+    //   - loads against a kernel that no longer exports its symbols
+    //     (modprobe error or worse, oops at runtime), or
+    //   - shadows the new built-in with a stale module of the same name.
+    // Without this wipe, the only safe path after a fragment edit is
+    // `build -d` (delete the whole chroot). With it, plain `build` reuses
+    // the kernel-src tree (KBuild handles config drift via fixdep) but
+    // still gets a clean modules tarball.
     crate::guard::bail_if_aborted()?;
+    if modules_dir.exists() {
+        std::fs::remove_dir_all(&modules_dir)
+            .with_context(|| format!("wipe stale modules staging dir {}", modules_dir.display()))?;
+    }
     std::fs::create_dir_all(&modules_dir)?;
     run_in_chroot(
         &chroot_dir,
