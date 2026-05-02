@@ -931,6 +931,425 @@ fi
     fi
 } >> "$OUT"
 
+section "37. Udev / eudev state"
+cap udevadm version
+cap udevadm settle --timeout=2
+{
+    echo "--- udev rules directories ---"
+    for d in /etc/udev/rules.d /lib/udev/rules.d /run/udev/rules.d; do
+        [ -d "$d" ] || continue
+        echo "[$d]"
+        ls -la "$d" 2>/dev/null | sed 's/^/  /'
+    done
+} >> "$OUT"
+# udev info dumps for every block + net device — surfaces the SUBSYSTEM,
+# DEVTYPE, attribute set udev can match against. Useful when a rule is
+# silently not firing.
+{
+    echo "--- udevadm info per net+block device ---"
+    for d in /sys/class/net/* /sys/class/block/*; do
+        [ -d "$d" ] || continue
+        echo "[$d]"
+        udevadm info --query=property --path="$d" 2>/dev/null | sed 's/^/  /'
+    done
+} >> "$OUT"
+
+section "38. Kernel taint + module detail + module params"
+# /proc/sys/kernel/tainted is a bitmask. Decode each bit so an operator
+# does not need to memorize the table from
+# Documentation/admin-guide/tainted-kernels.rst.
+{
+    echo "--- /proc/sys/kernel/tainted (decoded) ---"
+    t=$(cat /proc/sys/kernel/tainted 2>/dev/null)
+    echo "  raw value: $t"
+    [ -z "$t" ] && t=0
+    [ $((t & 1))      -ne 0 ] && echo "  G/P (1)     : proprietary module loaded"
+    [ $((t & 2))      -ne 0 ] && echo "  F   (2)     : module forced via insmod -f"
+    [ $((t & 4))      -ne 0 ] && echo "  S   (4)     : SMP with non-SMP-safe CPUs"
+    [ $((t & 8))      -ne 0 ] && echo "  R   (8)     : module forcibly unloaded"
+    [ $((t & 16))     -ne 0 ] && echo "  M   (16)    : machine check exception"
+    [ $((t & 32))     -ne 0 ] && echo "  B   (32)    : bad page reference / unexpected pte"
+    [ $((t & 64))     -ne 0 ] && echo "  U   (64)    : userspace-requested taint"
+    [ $((t & 128))    -ne 0 ] && echo "  D   (128)   : kernel died (oops/panic)"
+    [ $((t & 256))    -ne 0 ] && echo "  A   (256)   : ACPI table overridden"
+    [ $((t & 512))    -ne 0 ] && echo "  W   (512)   : kernel issued warning"
+    [ $((t & 1024))   -ne 0 ] && echo "  C   (1024)  : staging driver loaded"
+    [ $((t & 2048))   -ne 0 ] && echo "  I   (2048)  : firmware workaround for buggy platform"
+    [ $((t & 4096))   -ne 0 ] && echo "  O   (4096)  : out-of-tree module loaded"
+    [ $((t & 8192))   -ne 0 ] && echo "  E   (8192)  : unsigned module loaded"
+    [ $((t & 16384))  -ne 0 ] && echo "  K   (16384) : soft lockup occurred"
+    [ $((t & 32768))  -ne 0 ] && echo "  L   (32768) : live patch applied"
+    [ $((t & 65536))  -ne 0 ] && echo "  X   (65536) : auxiliary taint (distro-specific)"
+    [ $((t & 131072)) -ne 0 ] && echo "  T   (131072): kernel built with structleak/struct-randomize"
+} >> "$OUT"
+# Module parameter dump — only surfaces the parameters that have current
+# runtime values exposed via sysfs. A module loaded with `module foo=bar`
+# at boot shows the resolved value here.
+{
+    echo "--- /sys/module/*/parameters/* (loaded modules with parameters) ---"
+    for m in /sys/module/*/parameters; do
+        [ -d "$m" ] || continue
+        modname=$(echo "$m" | sed 's,/sys/module/\([^/]*\)/parameters,\1,')
+        any=0
+        for p in "$m"/*; do
+            [ -r "$p" ] || continue
+            v=$(cat "$p" 2>/dev/null)
+            [ -z "$v" ] && continue
+            [ "$any" = 0 ] && { echo "[$modname]"; any=1; }
+            printf "  %-25s = %s\n" "$(basename "$p")" "$v"
+        done
+    done
+} >> "$OUT"
+catf /proc/sys/kernel/modules_disabled
+catf /proc/sys/kernel/kexec_load_disabled
+
+section "39. Network offload + per-iface stats"
+# Per-iface offload features (TSO/GSO/GRO/RX/TX checksum, RSS, etc.) and
+# RX/TX statistics. RTL8125 EEE bug is a known cause of carrier flap;
+# `ethtool -K <iface> eee off` is the workaround once the bug is confirmed.
+if command -v ethtool >/dev/null 2>&1; then
+    {
+        echo "--- ethtool per non-virtual iface ---"
+        for i in $(ls /sys/class/net/ 2>/dev/null); do
+            case "$i" in lo|docker*|br-*|veth*|cni*|virbr*) continue ;; esac
+            echo "[$i]"
+            ethtool "$i" 2>&1 | sed 's/^/  /'
+            echo
+            echo "  -k offload features:"
+            ethtool -k "$i" 2>&1 | sed 's/^/    /'
+            echo
+            echo "  -S statistics (top 30):"
+            ethtool -S "$i" 2>&1 | head -30 | sed 's/^/    /'
+            echo
+            echo "  --show-eee:"
+            ethtool --show-eee "$i" 2>&1 | sed 's/^/    /'
+        done
+    } >> "$OUT"
+fi
+catf /proc/net/dev
+catf /proc/net/snmp
+catf /proc/net/snmp6
+catf /proc/net/sockstat
+catf /proc/net/sockstat6
+catf /proc/net/netstat
+
+section "40. netfilter / conntrack / bridge / routing tables"
+catf /proc/net/nf_conntrack
+{
+    echo "--- conntrack count + tunables ---"
+    [ -r /proc/sys/net/nf_conntrack_max ] && echo "  max:   $(cat /proc/sys/net/nf_conntrack_max)"
+    [ -r /proc/sys/net/netfilter/nf_conntrack_count ] && echo "  count: $(cat /proc/sys/net/netfilter/nf_conntrack_count)"
+} >> "$OUT"
+if command -v conntrack >/dev/null 2>&1; then
+    cap conntrack -L -o extended
+    cap conntrack -S
+fi
+# Legacy iptables (in case nftables compat layer is in play).
+if command -v iptables-legacy >/dev/null 2>&1; then
+    cap iptables-legacy -L -n -v
+    cap iptables-legacy -t nat -L -n -v
+fi
+if command -v iptables >/dev/null 2>&1; then
+    cap iptables -L -n -v
+    cap iptables -t nat -L -n -v
+fi
+cap ip rule
+cap ip route show table all
+if command -v bridge >/dev/null 2>&1; then
+    cap bridge link
+    cap bridge fdb
+    cap bridge mdb
+    cap bridge vlan
+fi
+cap ip netns list
+
+section "41. cgroup + namespace state"
+{
+    echo "--- /proc/cgroups (controllers) ---"
+    cat /proc/cgroups 2>/dev/null
+} >> "$OUT"
+{
+    echo "--- /sys/fs/cgroup mount + tree ---"
+    mount | grep cgroup
+    if [ -d /sys/fs/cgroup ]; then
+        # Top-level cgroups only — full tree can be enormous on a
+        # podman-heavy host.
+        find /sys/fs/cgroup -maxdepth 2 -type d 2>/dev/null | sort
+    fi
+} >> "$OUT"
+catf /proc/self/cgroup
+{
+    echo "--- /proc/<pid>/ns for pid 1 + current shell ---"
+    for pid in 1 self; do
+        echo "[$pid]"
+        ls -la "/proc/$pid/ns/" 2>/dev/null | sed 's/^/  /'
+    done
+} >> "$OUT"
+
+section "42. Power supply + LEDs + backlight + PWM"
+{
+    echo "--- /sys/class/power_supply ---"
+    for p in /sys/class/power_supply/*; do
+        [ -d "$p" ] || continue
+        n=$(basename "$p")
+        type=$(cat "$p/type" 2>/dev/null)
+        online=$(cat "$p/online" 2>/dev/null)
+        status=$(cat "$p/status" 2>/dev/null)
+        cap_pct=$(cat "$p/capacity" 2>/dev/null)
+        printf "  %-15s type=%-10s online=%s status=%s capacity=%s%%\n" \
+            "$n" "${type:-?}" "${online:-?}" "${status:-?}" "${cap_pct:-?}"
+    done
+} >> "$OUT"
+{
+    echo "--- /sys/class/leds ---"
+    for l in /sys/class/leds/*; do
+        [ -d "$l" ] || continue
+        n=$(basename "$l")
+        # Active trigger is the one wrapped in [brackets] in the trigger
+        # file. awk-extract the bracketed token; falls back to "(none)".
+        trig=$(awk '{for(i=1;i<=NF;i++) if($i ~ /^\[.*\]$/) {gsub(/[\[\]]/, "", $i); print $i; exit}}' "$l/trigger" 2>/dev/null)
+        bri=$(cat "$l/brightness" 2>/dev/null)
+        max=$(cat "$l/max_brightness" 2>/dev/null)
+        printf "  %-30s trigger=%-15s brightness=%s/%s\n" \
+            "$n" "${trig:-(none)}" "${bri:-?}" "${max:-?}"
+    done
+} >> "$OUT"
+{
+    echo "--- /sys/class/backlight ---"
+    for b in /sys/class/backlight/*; do
+        [ -d "$b" ] || continue
+        n=$(basename "$b")
+        printf "  %-25s brightness=%s/%s power=%s\n" "$n" \
+            "$(cat "$b/brightness" 2>/dev/null)" \
+            "$(cat "$b/max_brightness" 2>/dev/null)" \
+            "$(cat "$b/bl_power" 2>/dev/null)"
+    done
+} >> "$OUT"
+{
+    echo "--- /sys/class/pwm ---"
+    for c in /sys/class/pwm/pwmchip*; do
+        [ -d "$c" ] || continue
+        n=$(basename "$c")
+        echo "[$n npwm=$(cat "$c/npwm" 2>/dev/null)]"
+        for ch in "$c"/pwm*; do
+            [ -d "$ch" ] || continue
+            cn=$(basename "$ch")
+            printf "  %-10s enable=%s period=%s duty=%s polarity=%s\n" "$cn" \
+                "$(cat "$ch/enable" 2>/dev/null)" \
+                "$(cat "$ch/period" 2>/dev/null)" \
+                "$(cat "$ch/duty_cycle" 2>/dev/null)" \
+                "$(cat "$ch/polarity" 2>/dev/null)"
+        done
+    done
+} >> "$OUT"
+
+section "43. Bluetooth (if HCI device present)"
+cap ls /sys/class/bluetooth/
+if command -v hciconfig >/dev/null 2>&1; then
+    cap hciconfig -a
+fi
+if command -v bluetoothctl >/dev/null 2>&1; then
+    cap bluetoothctl --timeout 2 list
+fi
+catf /var/lib/bluetooth/
+
+section "44. PCIe link state per device (speed/width/AER)"
+# Per-PCI-device LinkCap vs LinkStatus — answers "is the slot training
+# at full PCIe gen3 x4 or did it drop to gen1 x1?". /sys/bus/pci avoids
+# the lspci dependency.
+{
+    echo "--- PCIe link speed/width per device ---"
+    for d in /sys/bus/pci/devices/*; do
+        n=$(basename "$d")
+        cls=$(cat "$d/class" 2>/dev/null)
+        cs=$(cat "$d/current_link_speed" 2>/dev/null)
+        cw=$(cat "$d/current_link_width" 2>/dev/null)
+        ms=$(cat "$d/max_link_speed" 2>/dev/null)
+        mw=$(cat "$d/max_link_width" 2>/dev/null)
+        printf "  %s class=%s  cur=%s @ x%s   max=%s @ x%s\n" \
+            "$n" "$cls" "${cs:-?}" "${cw:-?}" "${ms:-?}" "${mw:-?}"
+    done
+} >> "$OUT"
+# AER (Advanced Error Reporting) counters when CONFIG_PCIEAER=y.
+{
+    echo "--- AER error counters per port ---"
+    for d in /sys/bus/pci/devices/*/aer_dev_correctable /sys/bus/pci/devices/*/aer_dev_fatal /sys/bus/pci/devices/*/aer_dev_nonfatal; do
+        [ -r "$d" ] || continue
+        echo "[$d]"
+        cat "$d" 2>/dev/null | sed 's/^/  /'
+    done
+} >> "$OUT"
+if command -v lspci >/dev/null 2>&1; then
+    cap lspci -vv
+fi
+
+section "45. /var/log tail (every file, last 50 lines)"
+{
+    echo "--- /var/log file inventory ---"
+    find /var/log -type f -printf '%s\t%TY-%Tm-%Td %TH:%TM\t%p\n' 2>/dev/null \
+        | sort -k3 | sed 's/^/  /'
+} >> "$OUT"
+{
+    echo "--- tail -50 per /var/log file (text only, < 1 MiB each) ---"
+    for f in $(find /var/log -type f 2>/dev/null); do
+        # Skip binaries and absurdly large files (apk cache binaries land
+        # here on some images; tailing a 100 MiB rotated journal would
+        # dominate the dump).
+        sz=$(stat -c %s "$f" 2>/dev/null)
+        [ -z "$sz" ] && continue
+        if [ "$sz" -gt 1048576 ]; then
+            echo "[$f] >1MiB, skipped (size=$sz)"
+            continue
+        fi
+        # Binary detection: count NUL bytes in the first 4 KiB. >0 NULs =
+        # treat as binary. Done with `tr -d '\0' | wc -c` vs original
+        # length — pure shell, no `file` dep, no subshell-`continue`
+        # gymnastics that break in busybox sh.
+        head_orig=$(head -c 4096 "$f" 2>/dev/null | wc -c)
+        head_no_nul=$(head -c 4096 "$f" 2>/dev/null | tr -d '\0' | wc -c)
+        if [ "$head_orig" != "$head_no_nul" ]; then
+            echo "[$f] binary, skipped"
+            continue
+        fi
+        echo "[$f]"
+        tail -50 "$f" 2>/dev/null | sed 's/^/  /'
+    done
+} >> "$OUT"
+
+section "46. WiFi link details (live)"
+if command -v iw >/dev/null 2>&1; then
+    for w in /sys/class/net/wlan* /sys/class/net/wlp*; do
+        [ -d "$w" ] || continue
+        ifname=$(basename "$w")
+        cap iw dev "$ifname" link
+        cap iw dev "$ifname" station dump
+        cap iw dev "$ifname" survey dump
+        cap iw dev "$ifname" scan dump
+    done
+fi
+if command -v wpa_cli >/dev/null 2>&1; then
+    cap wpa_cli status
+    cap wpa_cli list_networks
+fi
+
+section "47. Boot history + login history + reboot reason"
+# wtmp/btmp parser with `last`. busybox ships a stub; util-linux's `last`
+# is more capable. Either works for "did the box reboot N times today".
+if command -v last >/dev/null 2>&1; then
+    cap last -x -n 30
+    cap last -x reboot -n 20
+fi
+if command -v lastlog >/dev/null 2>&1; then
+    cap lastlog
+fi
+catf /var/log/wtmp
+catf /var/log/btmp
+catf /var/log/lastlog
+# Boot reason hints from /sys (PMU / SoC-specific). RK3588 exposes nothing
+# standard, but pstore + dmesg first lines together usually answer it.
+{
+    echo "--- /proc/uptime + /proc/stat btime ---"
+    cat /proc/uptime
+    awk '/^btime/ {printf "btime=%s (epoch) -> %s\n", $2, strftime("%Y-%m-%dT%H:%M:%SZ", $2, 1)}' /proc/stat 2>/dev/null
+} >> "$OUT"
+
+section "48. nsswitch / hosts / name resolution chain"
+catf /etc/nsswitch.conf
+catf /etc/hosts
+catf /etc/host.conf
+catf /etc/networks
+catf /etc/services
+{
+    echo "--- /etc/resolv.conf chain (target if symlink) ---"
+    if [ -L /etc/resolv.conf ]; then
+        echo "  symlink -> $(readlink -f /etc/resolv.conf)"
+    fi
+    cat /etc/resolv.conf 2>/dev/null | sed 's/^/  /'
+} >> "$OUT"
+
+section "49. Initramfs contents (current image)"
+# Decoding the live initramfs requires unpacking it. The trick: zcat /
+# unxz / unzstd the file and pipe to `cpio -t` to list. mkinitfs may
+# emit gzip, xz, or zstd depending on /etc/mkinitfs/mkinitfs.conf.
+INITRAMFS=$(ls /boot/initramfs-* 2>/dev/null | head -1)
+if [ -n "$INITRAMFS" ]; then
+    {
+        echo "--- $INITRAMFS ---"
+        sz=$(stat -c %s "$INITRAMFS" 2>/dev/null)
+        echo "  size: $sz bytes"
+        # Detect compression by magic bytes (no pipe-into-{ subshell so
+        # the chosen decompressor is visible to the next command — busybox
+        # sh runs the right side of a pipe in a subshell).
+        magic=$(head -c 6 "$INITRAMFS" 2>/dev/null | od -An -t x1 -N 6 | tr -d ' \n')
+        echo "  magic: $magic"
+        case "$magic" in
+            1f8b*)         decomp="zcat" ;;
+            fd377a585a00*) decomp="unxz" ;;
+            28b52ffd*)     decomp="unzstd" ;;
+            *)             decomp="cat" ;;
+        esac
+        echo "  decompressor: $decomp"
+        if command -v "$decomp" >/dev/null 2>&1 && command -v cpio >/dev/null 2>&1; then
+            echo "  contents (cpio -t, head 200):"
+            "$decomp" < "$INITRAMFS" 2>/dev/null | cpio -t 2>/dev/null | head -200 | sed 's/^/    /'
+        else
+            echo "  (decompressor or cpio missing — listing skipped)"
+        fi
+    } >> "$OUT"
+fi
+
+section "50. U-Boot environment (from Linux)"
+# fw_printenv reads the U-Boot environment partition directly. Requires
+# /etc/fw_env.config pointing at the right offset. Skipped silently if
+# the tool is absent.
+if command -v fw_printenv >/dev/null 2>&1; then
+    catf /etc/fw_env.config
+    cap fw_printenv
+fi
+
+section "51. Boot timing reconstruction"
+# Pull "Started"/"Stopping" lines from /var/log/rc.log with their dmesg
+# timestamps. Approximates systemd-analyze critical-chain on OpenRC.
+if [ -r /var/log/rc.log ]; then
+    {
+        echo "--- rc.log start events with dmesg ts (head 80) ---"
+        head -200 /var/log/rc.log 2>/dev/null | grep -E 'Service|started|stopped|Stopping|Starting' | head -80 | sed 's/^/  /'
+    } >> "$OUT"
+fi
+{
+    echo "--- dmesg first 50 lines (boot timeline) ---"
+    dmesg 2>/dev/null | head -50
+} >> "$OUT"
+{
+    echo "--- dmesg per-subsystem first-message timestamps ---"
+    dmesg 2>/dev/null | awk '
+        match($0, /^\[[ ]*([0-9.]+)\][ ]*([^:[]+)[:[]/, m) {
+            sub("^[ ]+", "", m[2]); sub("[ ]+$", "", m[2])
+            if (!seen[m[2]]++) printf "  %12.3fs  %s\n", m[1], m[2]
+        }
+    ' | sort -n | head -50
+} >> "$OUT"
+
+section "52. RAID + LVM + crypt"
+catf /proc/mdstat
+if command -v vgs >/dev/null 2>&1; then
+    cap vgs
+    cap pvs
+    cap lvs
+fi
+if [ -e /dev/mapper/control ]; then
+    cap dmsetup info
+    cap dmsetup ls --tree
+fi
+if command -v cryptsetup >/dev/null 2>&1; then
+    cap cryptsetup status
+
+    {
+        echo "--- /etc/crypttab (if present) ---"
+        if [ -r /etc/crypttab ]; then cat /etc/crypttab; else echo "(absent)"; fi
+    } >> "$OUT"
+fi
+
 # Final size + permissions hint.
 {
     echo
