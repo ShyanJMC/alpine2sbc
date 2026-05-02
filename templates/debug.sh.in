@@ -468,6 +468,469 @@ section "18. Build provenance"
 catf /etc/build.lock
 catf /boot/build.lock
 
+section "19. Storage layout + filesystem tunables"
+cap blkid
+cap sfdisk -d /dev/mmcblk0 2>/dev/null
+cap sfdisk -d /dev/mmcblk1 2>/dev/null
+cap sfdisk -d /dev/nvme0n1 2>/dev/null
+# tune2fs on each ext4 — surfaces "Default mount options:" (ro/rw bake-in),
+# orphan_file feature state, mount counts, last-fsck timestamp. The "ro
+# baked into superblock" class of bug surfaces here first.
+{
+    echo "--- tune2fs -l per ext4 partition ---"
+    for dev in $(blkid -t TYPE=ext4 -o device 2>/dev/null); do
+        echo "[$dev]"
+        tune2fs -l "$dev" 2>&1 | sed 's/^/  /'
+    done
+} >> "$OUT"
+{
+    echo "--- vfat dosfsck (read-only, on unmounted partitions only) ---"
+    for dev in $(blkid -t TYPE=vfat -o device 2>/dev/null); do
+        # Skip mounted — fsck.vfat refuses to read-only-check a mounted fs.
+        mountpoint=$(awk -v d="$dev" '$1==d {print $2; exit}' /proc/mounts)
+        if [ -n "$mountpoint" ]; then
+            echo "[$dev mounted at $mountpoint — skipped]"
+            continue
+        fi
+        echo "[$dev]"
+        fsck.vfat -nv "$dev" 2>&1 | sed 's/^/  /'
+    done
+} >> "$OUT"
+
+section "20. Storage health (eMMC / SD / NVMe)"
+# eMMC / SD lifetime estimate. /sys/class/mmc_host/mmc*/mmc*/{life_time,
+# pre_eol_info,enhanced_area_offset,name,manfid,oemid,...}. Vendor-specific
+# but life_time/pre_eol_info are the JEDEC standard "wear" indicators.
+{
+    echo "--- mmc_host vendor + lifetime ---"
+    for h in /sys/class/mmc_host/*; do
+        [ -d "$h" ] || continue
+        echo "[$h]"
+        for child in "$h"/mmc*; do
+            [ -d "$child" ] || continue
+            for f in name manfid oemid type cid csd serial date life_time pre_eol_info \
+                     enhanced_area_offset enhanced_area_size; do
+                if [ -r "$child/$f" ]; then
+                    printf "  %-25s = %s\n" "$f" "$(cat "$child/$f" 2>/dev/null)"
+                fi
+            done
+        done
+    done
+} >> "$OUT"
+# /proc/diskstats for I/O counters. Format: see Documentation/admin-guide/iostats.rst.
+cap cat /proc/diskstats
+# Per-block-device queue settings — affects performance on flash storage.
+{
+    echo "--- /sys/block/<dev>/queue tuning ---"
+    for d in /sys/block/mmcblk* /sys/block/nvme* /sys/block/sd*; do
+        [ -d "$d" ] || continue
+        n=$(basename "$d")
+        echo "[$n]"
+        for f in scheduler rotational nr_requests read_ahead_kb max_sectors_kb \
+                 nomerges add_random; do
+            [ -r "$d/queue/$f" ] && printf "  %-20s = %s\n" "$f" "$(cat "$d/queue/$f" 2>/dev/null)"
+        done
+    done
+} >> "$OUT"
+# NVMe SMART + namespace info if device + nvme-cli present.
+if command -v nvme >/dev/null 2>&1; then
+    for ns in /dev/nvme*n1; do
+        [ -e "$ns" ] || continue
+        cap nvme smart-log "$ns"
+        cap nvme list-ns "$ns"
+    done
+fi
+if command -v smartctl >/dev/null 2>&1; then
+    for d in /dev/sd? /dev/nvme*n1; do
+        [ -e "$d" ] || continue
+        cap smartctl -a "$d"
+    done
+fi
+
+section "21. CPU freq + thermal + power"
+# cpufreq: governor + current/min/max per CPU. A board stuck at min freq
+# almost always boils down to wrong governor or missing cpufreq driver.
+{
+    echo "--- cpufreq state per cpu ---"
+    for c in /sys/devices/system/cpu/cpu[0-9]*/cpufreq; do
+        [ -d "$c" ] || continue
+        cpu=$(echo "$c" | sed 's,/sys/devices/system/cpu/\(cpu[0-9]*\)/cpufreq,\1,')
+        gov=$(cat "$c/scaling_governor" 2>/dev/null)
+        cur=$(cat "$c/scaling_cur_freq" 2>/dev/null)
+        min=$(cat "$c/scaling_min_freq" 2>/dev/null)
+        max=$(cat "$c/scaling_max_freq" 2>/dev/null)
+        avail=$(cat "$c/scaling_available_governors" 2>/dev/null)
+        printf "  %s gov=%s cur=%s min=%s max=%s available=[%s]\n" \
+            "$cpu" "$gov" "$cur" "$min" "$max" "$avail"
+    done
+} >> "$OUT"
+{
+    echo "--- thermal zones ---"
+    for z in /sys/class/thermal/thermal_zone*; do
+        [ -d "$z" ] || continue
+        n=$(basename "$z")
+        type=$(cat "$z/type" 2>/dev/null)
+        temp=$(cat "$z/temp" 2>/dev/null)
+        # Convert millidegrees to degrees for readability.
+        if [ -n "$temp" ]; then
+            tc=$(awk -v t="$temp" 'BEGIN{printf "%.1f", t/1000}')
+        else
+            tc="?"
+        fi
+        printf "  %-20s type=%-30s temp=%s C\n" "$n" "$type" "$tc"
+        # Trip points — at what temperature does the thermal framework
+        # throttle / shut down? Useful when the board reboots under load.
+        for tp in "$z"/trip_point_*_temp; do
+            [ -r "$tp" ] || continue
+            tpn=$(basename "$tp" | sed 's/trip_point_\([0-9]*\)_temp/\1/')
+            tpt=$(cat "$tp" 2>/dev/null)
+            tpy=$(cat "$z/trip_point_${tpn}_type" 2>/dev/null)
+            [ -n "$tpt" ] && printf "    trip[%s] %s @ %s mC\n" "$tpn" "$tpy" "$tpt"
+        done
+    done
+} >> "$OUT"
+{
+    echo "--- cooling devices ---"
+    for c in /sys/class/thermal/cooling_device*; do
+        [ -d "$c" ] || continue
+        n=$(basename "$c")
+        type=$(cat "$c/type" 2>/dev/null)
+        cur=$(cat "$c/cur_state" 2>/dev/null)
+        max=$(cat "$c/max_state" 2>/dev/null)
+        printf "  %s type=%s state=%s/%s\n" "$n" "$type" "$cur" "$max"
+    done
+} >> "$OUT"
+{
+    echo "--- regulators (active only) ---"
+    for r in /sys/class/regulator/regulator.*; do
+        [ -d "$r" ] || continue
+        name=$(cat "$r/name" 2>/dev/null)
+        state=$(cat "$r/state" 2>/dev/null)
+        users=$(cat "$r/num_users" 2>/dev/null)
+        # Skip disabled with zero users to keep the list short.
+        [ "$state" = "disabled" ] && [ "$users" = "0" ] && continue
+        v=$(cat "$r/microvolts" 2>/dev/null)
+        printf "  %-30s state=%-10s users=%-3s uV=%s\n" \
+            "${name:-?}" "${state:-?}" "${users:-?}" "${v:-?}"
+    done
+} >> "$OUT"
+catf /sys/power/state
+catf /sys/power/wakeup_count
+
+section "22. Memory pressure + slab + OOM"
+cap cat /proc/buddyinfo
+cap cat /proc/zoneinfo
+cap cat /proc/slabinfo
+# PSI (pressure stall info) — kernel 4.20+ accounting of memory/cpu/io stalls.
+catf /proc/pressure/cpu
+catf /proc/pressure/memory
+catf /proc/pressure/io
+# Top memory consumers — sorted RSS, no header.
+{
+    echo "--- top RSS (process oom_score) ---"
+    ps -eo pid,user,rss,vsz,oom_score,oom_score_adj,comm 2>/dev/null \
+        | sort -k3 -nr | head -20
+} >> "$OUT"
+catf /proc/sys/vm/overcommit_memory
+catf /proc/sys/vm/swappiness
+
+section "23. Time + NTP + RTC"
+cap date -u
+cap date
+cap hwclock --show 2>&1
+catf /etc/timezone
+catf /etc/localtime-source
+{
+    echo "--- /sys/class/rtc enumeration ---"
+    for r in /sys/class/rtc/rtc*; do
+        [ -d "$r" ] || continue
+        echo "[$r]"
+        for f in name date time hctosys since_epoch wakealarm; do
+            [ -r "$r/$f" ] && printf "  %-15s = %s\n" "$f" "$(cat "$r/$f" 2>/dev/null)"
+        done
+    done
+} >> "$OUT"
+if command -v chronyc >/dev/null 2>&1; then
+    cap chronyc tracking
+    cap chronyc sources
+    cap chronyc sourcestats
+fi
+catf /etc/chrony/chrony.conf
+
+section "24. DNS + connectivity smoke test"
+# Quick reachability tests. Each uses a short timeout so a broken default
+# route doesn't block the whole script for minutes.
+{
+    echo "--- ping default gateway ---"
+    gw=$(ip route 2>/dev/null | awk '/^default/ {print $3; exit}')
+    if [ -n "$gw" ]; then
+        ping -c 2 -W 2 "$gw" 2>&1
+    else
+        echo "(no default route)"
+    fi
+} >> "$OUT"
+cap ping -c 2 -W 3 8.8.8.8
+cap ping -c 2 -W 3 1.1.1.1
+{
+    echo "--- DNS resolve test (getent ahosts) ---"
+    for h in alpinelinux.org github.com one.one.one.one; do
+        printf "  %s -> " "$h"
+        result=$(getent ahosts "$h" 2>&1 | head -1)
+        echo "${result:-(no answer)}"
+    done
+} >> "$OUT"
+if command -v curl >/dev/null 2>&1; then
+    cap curl -m 5 -sS -o /dev/null -w 'http %{http_code} | dns=%{time_namelookup} conn=%{time_connect} total=%{time_total}\n' http://example.com
+fi
+
+section "25. Sockets + listening services"
+# `ss` ships in iproute2 (already in BASELINE indirectly via util-linux);
+# falls back to netstat if missing. -p adds owning process; -n keeps it
+# fast (no DNS lookup).
+if command -v ss >/dev/null 2>&1; then
+    cap ss -tlnp
+    cap ss -ulnp
+    cap ss -tnp
+    cap ss -s
+elif command -v netstat >/dev/null 2>&1; then
+    cap netstat -tlnp
+    cap netstat -ulnp
+fi
+cap ip neigh
+cap arp -an
+
+section "26. cron + scheduled jobs"
+cap ls -la /etc/crontabs/
+cap ls -la /etc/periodic/
+{
+    echo "--- /etc/crontabs/* contents ---"
+    for f in /etc/crontabs/*; do
+        [ -f "$f" ] || continue
+        echo "[$f]"
+        cat "$f" | sed 's/^/  /'
+    done
+} >> "$OUT"
+cap rc-service crond status
+
+section "27. DRM / framebuffer / display"
+{
+    echo "--- /sys/class/drm ---"
+    for d in /sys/class/drm/*; do
+        [ -d "$d" ] || continue
+        n=$(basename "$d")
+        status=$(cat "$d/status" 2>/dev/null)
+        enabled=$(cat "$d/enabled" 2>/dev/null)
+        modes=$(cat "$d/modes" 2>/dev/null | head -3)
+        printf "  %-25s status=%-15s enabled=%-10s modes=%s\n" \
+            "$n" "${status:-?}" "${enabled:-?}" "${modes:-?}"
+    done
+} >> "$OUT"
+{
+    echo "--- /sys/class/graphics/fb* ---"
+    for f in /sys/class/graphics/fb*; do
+        [ -d "$f" ] || continue
+        n=$(basename "$f")
+        echo "[$n]"
+        for g in name modes virtual_size bits_per_pixel; do
+            [ -r "$f/$g" ] && printf "  %-20s = %s\n" "$g" "$(cat "$f/$g" 2>/dev/null)"
+        done
+    done
+} >> "$OUT"
+cap cat /proc/fb
+
+section "28. Audio + input + hwmon"
+cap cat /proc/asound/cards
+cap cat /proc/asound/version
+{
+    echo "--- /proc/asound/card*/codec* ---"
+    for c in /proc/asound/card*/codec#*; do
+        [ -f "$c" ] || continue
+        echo "[$c]"
+        head -10 "$c" | sed 's/^/  /'
+    done
+} >> "$OUT"
+catf /proc/bus/input/devices
+{
+    echo "--- /sys/class/hwmon ---"
+    for h in /sys/class/hwmon/hwmon*; do
+        [ -d "$h" ] || continue
+        n=$(basename "$h")
+        name=$(cat "$h/name" 2>/dev/null)
+        echo "[$n: $name]"
+        # Each numbered tempN_input / inN_input / fanN_input is a sensor.
+        for s in "$h"/temp*_input "$h"/in*_input "$h"/fan*_input "$h"/curr*_input; do
+            [ -r "$s" ] || continue
+            sn=$(basename "$s")
+            sv=$(cat "$s" 2>/dev/null)
+            label_path="${s%_input}_label"
+            label=$([ -r "$label_path" ] && cat "$label_path" 2>/dev/null)
+            printf "  %-15s = %s%s\n" "$sn" "$sv" "${label:+ ($label)}"
+        done
+    done
+} >> "$OUT"
+
+section "29. I2C + GPIO + SPI bus state"
+cap ls /sys/bus/i2c/devices/
+cap ls /sys/bus/spi/devices/
+{
+    echo "--- I2C clients (compatible + driver) ---"
+    for c in /sys/bus/i2c/devices/*; do
+        [ -d "$c" ] || continue
+        n=$(basename "$c")
+        # Skip i2c-N adapters; we only want the device children (X-YYYY format).
+        case "$n" in i2c-*) continue ;; esac
+        drv=$(readlink -f "$c/driver" 2>/dev/null)
+        modalias=$(cat "$c/modalias" 2>/dev/null)
+        printf "  %-15s modalias=%s driver=%s\n" "$n" "${modalias:-?}" "${drv##*/}"
+    done
+} >> "$OUT"
+if command -v gpioinfo >/dev/null 2>&1; then
+    cap gpioinfo
+fi
+if command -v i2cdetect >/dev/null 2>&1; then
+    # Probing every I2C bus can stall the console — keep it informational
+    # only (list the buses, don't issue a `-q` scan that may wedge a chip).
+    cap i2cdetect -l
+fi
+
+section "30. Watchdog state"
+cap ls -la /dev/watchdog*
+{
+    echo "--- /sys/class/watchdog ---"
+    for w in /sys/class/watchdog/watchdog*; do
+        [ -d "$w" ] || continue
+        echo "[$(basename "$w")]"
+        for f in identity nowayout state status timeleft timeout; do
+            [ -r "$w/$f" ] && printf "  %-12s = %s\n" "$f" "$(cat "$w/$f" 2>/dev/null)"
+        done
+    done
+} >> "$OUT"
+if command -v wdctl >/dev/null 2>&1; then
+    cap wdctl
+fi
+
+section "31. sysctl runtime (filtered)"
+# Filtered to the keys we care about for SBC server boards: networking,
+# memory, ipc, fs limits, kernel hardening (the values we set in
+# generate_sysctl_security / generate_sysctl_containers).
+{
+    echo "--- sysctl filtered ---"
+    sysctl -a 2>/dev/null | grep -E '^(net\.(ipv4|ipv6|core|bridge|netfilter)\.|vm\.|fs\.|kernel\.(panic|hostname|domainname|core_pattern|sysrq|kptr_restrict|dmesg_restrict|perf_event_paranoid|unprivileged_bpf_disabled|yama)|user\.max_user_namespaces|kernel\.unprivileged_userns_clone)' | sort
+} >> "$OUT"
+
+section "32. Pstore / ramoops (prior boot crash capture)"
+# /sys/fs/pstore is the modern interface; /dev/pstore the legacy one.
+# The board-config pins ramoops via reserved-memory + pstore_ram so a
+# kernel oops survives reboot — but only if /sys/fs/pstore is mounted.
+cap mount | grep pstore
+cap ls -la /sys/fs/pstore/
+{
+    echo "--- pstore contents (tail of each file) ---"
+    for f in /sys/fs/pstore/*; do
+        [ -f "$f" ] || continue
+        echo "[$f]"
+        tail -100 "$f" 2>/dev/null | sed 's/^/  /'
+    done
+} >> "$OUT"
+
+section "33. Containers + podman + subuid/subgid"
+catf /etc/subuid
+catf /etc/subgid
+catf /etc/containers/registries.conf
+catf /etc/containers/storage.conf
+if command -v podman >/dev/null 2>&1; then
+    cap podman info
+    cap podman ps -a
+    cap podman images
+    cap podman system df
+    # Per-user storage config — points to ~/.config/containers/. Useful
+    # when rootless podman misbehaves under a specific user.
+    if [ -n "${SUDO_USER:-}" ]; then
+        cap su - "$SUDO_USER" -c 'podman info'
+    fi
+fi
+
+section "34. Locale + environment"
+cap locale
+catf /etc/locale.conf
+catf /etc/profile
+{
+    echo "--- /etc/profile.d/*.sh ---"
+    for f in /etc/profile.d/*.sh; do
+        [ -f "$f" ] || continue
+        echo "[$f]"
+        cat "$f" | sed 's/^/  /'
+    done
+} >> "$OUT"
+{
+    echo "--- root environment (sanitized) ---"
+    env | grep -vE '^(LS_COLORS|TERM|PS1|HISTFILE)' | sort
+} >> "$OUT"
+
+section "35. Capabilities + security posture"
+if command -v capsh >/dev/null 2>&1; then
+    cap capsh --print
+fi
+catf /proc/self/status
+catf /proc/sys/kernel/cap_last_cap
+# SELinux / AppArmor / Yama / loadpin — most are disabled on Alpine but
+# the file presence answers "is the kernel even built with the LSM?".
+{
+    echo "--- LSM availability ---"
+    for f in /sys/kernel/security/apparmor/profiles \
+             /sys/fs/selinux/enforce \
+             /proc/sys/kernel/yama/ptrace_scope \
+             /sys/kernel/security/lockdown; do
+        printf "  %-50s -> " "$f"
+        if [ -r "$f" ]; then
+            head -1 "$f" 2>/dev/null
+        else
+            echo "(not present)"
+        fi
+    done
+} >> "$OUT"
+# File-mode audit of known-sensitive files. A 0644 shadow file or a
+# world-writable sshd_config has been the actual root cause of more than
+# one "but I locked it down" incident.
+{
+    echo "--- mode + owner of sensitive files ---"
+    for f in /etc/passwd /etc/shadow /etc/group /etc/gshadow \
+             /etc/ssh/sshd_config /etc/ssh/ssh_host_*_key /etc/doas.conf \
+             /etc/sudoers /etc/securetty /etc/inittab /root/.ssh/authorized_keys \
+             /home/*/.ssh/authorized_keys; do
+        # Glob may not expand; let `stat` fail silently for nonexistent paths.
+        [ -e "$f" ] || continue
+        stat -c '  %a %U:%G %n' "$f" 2>/dev/null
+    done
+} >> "$OUT"
+
+section "36. Process tree + open file descriptors"
+# `pstree` is concise; falls back to `ps -ef --forest` (busybox ps lacks
+# --forest, so use pstree if installed).
+if command -v pstree >/dev/null 2>&1; then
+    cap pstree -ap
+else
+    cap ps -ef
+fi
+# Top FD count per process — catches FD leaks before they hit ulimit.
+{
+    echo "--- top FD count by process ---"
+    for d in /proc/[0-9]*; do
+        [ -d "$d/fd" ] || continue
+        n=$(ls "$d/fd" 2>/dev/null | wc -l)
+        c=$(cat "$d/comm" 2>/dev/null)
+        echo "$n $(basename "$d") $c"
+    done | sort -nr | head -15 | awk '{printf "  fd=%-5s pid=%-6s comm=%s\n", $1, $2, $3}'
+} >> "$OUT"
+# Listening process per port — duplicates section 25 ss output but groups
+# differently (per-process instead of per-port).
+{
+    echo "--- /proc/<pid>/net/tcp,udp listeners ---"
+    if command -v ss >/dev/null 2>&1; then
+        ss -tulnp 2>/dev/null | head -50
+    fi
+} >> "$OUT"
+
 # Final size + permissions hint.
 {
     echo
