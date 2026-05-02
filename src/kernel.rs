@@ -211,20 +211,25 @@ fn build_kernel(
         }
     }
 
-    // Skip build if artifacts already exist (resume after successful prior run)
-    let image_path = kern_src_dir.join("arch/arm64/boot/Image");
-    if !fresh && image_path.exists() && modules_tar.exists() {
-        info!("Kernel already built — skipping build step (use -d to force rebuild)");
-        let version = detect_kernel_version(&modules_dir.join("lib/modules"))
-            .context("Kernel artifacts exist but modules dir is empty — cannot resume without a version; rebuild with -d")?;
-        return Ok(KernelArtifacts {
-            version,
-            vmlinuz: image_path,
-            dtb_dir: kern_src_dir.join("arch/arm64/boot/dts/rockchip"),
-            modules_tar: Some(modules_tar),
-            apk_path: None,
-        });
-    }
+    // No early-return when Image + modules tarball already exist.
+    //
+    // Previously this branch checked `image_path.exists() && modules_tar.exists()`
+    // and returned `KernelArtifacts` straight from disk, on the theory that "if
+    // the kernel is already built, skip the build". That theory is wrong: it
+    // skips before `make` runs, so KBuild's `fixdep` never gets a chance to
+    // notice that .config or fragment files changed, and a fragment edit
+    // (e.g. flipping CONFIG_R8169 from `# is not set` to `=m`) silently does
+    // not take effect on the next `build`. The operator only sees the
+    // "Kernel already built — skipping" line and trusts a tree that does not
+    // contain the symbol they just enabled.
+    //
+    // KBuild itself is the right incrementality mechanism. Running `make
+    // -j$(nproc) Image modules dtbs` on an up-to-date tree is a stat-walk
+    // (a few seconds, no compilation) and on a stale tree it rebuilds only
+    // the objects whose CONFIG_* deps actually changed. Modules_install +
+    // tarball regen run unconditionally too — cheap (a few seconds) and
+    // means a `=m`→`=n` flip cannot leak the prior .ko into the tarball
+    // (combined with the modules-staging wipe in step 6 below).
 
     // Optional: inject a ramoops reserved-memory node into the board's DTS
     // before `make dtbs` so kernel panics survive a warm reset and end up in
