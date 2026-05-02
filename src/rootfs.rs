@@ -989,6 +989,28 @@ fn configure_via_chroot(
         // plugged in post-deploy gets a valid regdomain on first scan instead of
         // `regulatory_set_wiphy_regd_sync()` failing silently.
         "wireless-regdb",
+        // pciutils — provides `lspci`. Without it, `lspci` is absent on the
+        // target and operators triaging "why is eth0 missing" cannot enumerate
+        // PCIe devices to confirm the controller is present. ~80 KiB.
+        "pciutils",
+        // ethtool — link-state, ring sizes, offload toggles, EEPROM dumps.
+        // Mandatory for diagnosing 2.5GbE flakiness on RTL8125 (which has a
+        // notorious EEE/ASPM interaction). ~250 KiB.
+        "ethtool",
+        // NetworkManager + nmtui curses UI + WiFi backend. NOT auto-enabled
+        // (operator runs `rc-update add networkmanager default && rc-update
+        // del networking boot` to switch). ifupdown-ng stays in BASELINE_BOOT
+        // so first boot has DHCP via /etc/network/interfaces; NM is opt-in.
+        // Two managers on the same interface fight over carrier/IP — never
+        // enable both at once.
+        "networkmanager",
+        "networkmanager-tui",
+        "networkmanager-wifi",
+        // wpa_supplicant — required by NM-WiFi for WPA2/WPA3 auth.
+        "wpa_supplicant",
+        // iw — userspace tool for cfg80211 (channel scan, regdom, link info).
+        // ~150 KiB. Pairs with wireless-regdb above.
+        "iw",
     ];
     let mut all: Vec<String> = BASELINE.iter().map(|s| s.to_string()).collect();
     all.extend(config.packages.all_packages());
