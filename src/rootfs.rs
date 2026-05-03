@@ -291,16 +291,7 @@ fn configure_system_files(
     // /etc/securetty — their fixups are also re-applied post-apk-add.
 
     // /etc/resolv.conf
-    let ns = config
-        .network
-        .as_ref()
-        .and_then(|n| n.dns.as_ref())
-        .map(|d| d.nameservers.as_slice())
-        .unwrap_or(&[]);
-    if !ns.is_empty() {
-        let resolv: String = ns.iter().map(|s| format!("nameserver {}\n", s)).collect();
-        write_file(rootfs, "etc/resolv.conf", &resolv)?;
-    }
+    write_file(rootfs, "etc/resolv.conf", &build_resolv_conf(config))?;
 
     // /etc/network/interfaces
     let ifaces = generate_interfaces(config, board);
@@ -373,20 +364,94 @@ fn reapply_baselayout_files(
     let extra_repos = config.packages.repository_urls();
     write_apk_repositories(rootfs, alpine_version, &extra_repos)?;
 
-    // /etc/resolv.conf — only if operator configured static nameservers. On
-    // DHCP deployments dhcpcd rewrites this file on every boot, so leaving a
-    // stomped-empty file is fine (dhcpcd will repopulate). On static-ip
-    // configs the file has to survive.
-    let ns = config
+    // /etc/resolv.conf — re-write post-apk to undo any stomp that the
+    // openresolv / openssh / dnsmasq postinstall hooks may have applied.
+    write_file(rootfs, "etc/resolv.conf", &build_resolv_conf(config))?;
+
+    // /etc/NetworkManager/conf.d/99-fallback-dns.conf — pin our four public
+    // nameservers as global fallback DNS for every NM-managed connection.
+    // With NM's default `dns=default` plugin, /etc/resolv.conf is rewritten
+    // from the union of (a) active-connection DNS (DHCP-provided + static),
+    // and (b) global-dns-domain-* servers. Putting the public list in (b)
+    // keeps DHCP DNS as primary on a corporate LAN AND guarantees
+    // resolution survives a DHCP server that hands out no DNS.
+    write_nm_fallback_dns(rootfs)?;
+
+    Ok(())
+}
+
+/// Default nameservers shipped in /etc/resolv.conf and as NetworkManager
+/// global fallback. Order:
+///   1.1.1.1 — Cloudflare primary
+///   1.1.1.2 — Cloudflare malware-blocking primary
+///   8.8.8.8 — Google primary
+///   8.8.4.4 — Google secondary
+///
+/// Listed in the resolver's preference order: glibc tries entries top-down.
+/// Cloudflare first because their median latency on EU/AM peering is lower
+/// than Google's; the malware-blocker is second so a quick failover lands
+/// on a still-Cloudflare anycast box; Google is the third-party fallback so
+/// "everything is down" failure mode requires both Cloudflare AND Google
+/// outages simultaneously.
+const DEFAULT_RESOLV_NAMESERVERS: &[&str] = &[
+    "1.1.1.1",
+    "1.1.1.2",
+    "8.8.8.8",
+    "8.8.4.4",
+];
+
+/// Build the /etc/resolv.conf body. Operator-configured nameservers (from
+/// `[network.dns]` in config.toml) come first; the four public defaults
+/// always follow them as an unconditional fallback. This way:
+///   - operator's preferred DNS wins on a healthy network
+///   - if the operator's DNS is unreachable (typical at firstboot on a new
+///     VLAN), glibc falls through to the public anycast servers and the
+///     box still resolves names — apk update, machine-id reg, curl, etc.
+///   - operator NEVER has to remember to ALSO add public DNS as fallback;
+///     that's what this builder is for.
+fn build_resolv_conf(config: &Config) -> String {
+    let mut out = String::new();
+    out.push_str("# /etc/resolv.conf - managed by alpine2sbc.\n");
+    out.push_str("# NetworkManager (with dns=default) overwrites this on each connection-up.\n");
+    out.push_str("# The same four public fallbacks are also pinned as NM global-dns-domain-*\n");
+    out.push_str("# in /etc/NetworkManager/conf.d/99-fallback-dns.conf, so they survive an NM rewrite.\n");
+    let operator_ns = config
         .network
         .as_ref()
         .and_then(|n| n.dns.as_ref())
         .map(|d| d.nameservers.as_slice())
         .unwrap_or(&[]);
-    if !ns.is_empty() {
-        let resolv: String = ns.iter().map(|s| format!("nameserver {}\n", s)).collect();
-        write_file(rootfs, "etc/resolv.conf", &resolv)?;
+    for s in operator_ns {
+        out.push_str(&format!("nameserver {}\n", s));
     }
+    for s in DEFAULT_RESOLV_NAMESERVERS {
+        out.push_str(&format!("nameserver {}\n", s));
+    }
+    out.push_str("options timeout:2 attempts:2 rotate single-request-reopen\n");
+    out
+}
+
+/// Write /etc/NetworkManager/conf.d/99-fallback-dns.conf so NM's
+/// `dns=default` plugin appends the four public fallbacks to whatever
+/// DHCP / static-config provides. The `[global-dns-domain-*]` section
+/// applies to every domain (no `name=` override).
+fn write_nm_fallback_dns(rootfs: &Path) -> Result<()> {
+    let mut body = String::from(
+        "# /etc/NetworkManager/conf.d/99-fallback-dns.conf - managed by alpine2sbc.\n\
+         # NetworkManager dns=default plugin appends these to whatever DHCP/static\n\
+         # provides, so resolution survives a DHCP server that hands out no DNS.\n\
+         #\n\
+         # Edit /etc/resolv.conf at runtime to override; NM will preserve operator\n\
+         # changes if the file's mtime is newer than NM's last rewrite. To remove\n\
+         # the fallback entirely, delete this file and `rc-service networkmanager\n\
+         # restart`.\n\
+         \n\
+         [global-dns-domain-*]\n\
+         servers=",
+    );
+    body.push_str(&DEFAULT_RESOLV_NAMESERVERS.join(","));
+    body.push('\n');
+    write_file(rootfs, "etc/NetworkManager/conf.d/99-fallback-dns.conf", &body)?;
     Ok(())
 }
 
