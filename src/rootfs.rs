@@ -1192,6 +1192,19 @@ fn configure_via_chroot(
     let use_doas = config.sudo.use_doas;
     if use_doas {
         run_in_chroot(rootfs, "apk add --no-cache doas").ok();
+        // Symlink /usr/bin/sudo -> /usr/bin/doas. Lots of upstream tooling
+        // (Ansible's default `become_method: sudo`, Makefiles, install.sh
+        // scripts, third-party docs) hard-codes the literal string `sudo`.
+        // doas is argv-compatible enough for the common `sudo <cmd>` and
+        // `sudo -u <user> <cmd>` shapes; the symlink lets that tooling Just
+        // Work without per-image patching. `ln -sf` is idempotent. Skip the
+        // shim if the real `sudo` package is also installed (defensive — the
+        // current branch only installs one or the other, but a config edit
+        // could change that).
+        run_in_chroot(
+            rootfs,
+            "[ ! -e /usr/bin/sudo ] && ln -sf /usr/bin/doas /usr/bin/sudo || true",
+        ).ok();
     } else {
         run_in_chroot(rootfs, "apk add --no-cache sudo").ok();
     }

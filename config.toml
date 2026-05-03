@@ -108,6 +108,10 @@ shell = "/bin/ash"
 [sudo]
 # doas (OpenBSD-style) is the Alpine convention. Set false to use sudo.
 # Either way, only `wheel` members can escalate by default.
+# When use_doas = true, /usr/bin/sudo is symlinked to /usr/bin/doas so tooling
+# that hard-codes the literal `sudo` (Ansible's default become_method, install
+# scripts, README snippets) Just Works. doas is argv-compatible with the
+# common `sudo <cmd>` and `sudo -u <user> <cmd>` shapes.
 use_doas = true
 
 # Require password on every escalation. false → NOPASSWD-style rules. Audit
