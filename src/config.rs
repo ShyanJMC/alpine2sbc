@@ -81,6 +81,13 @@ pub struct UserConfig {
     pub shell: String,
     #[serde(default)]
     pub primary: Option<bool>,
+    /// Per-user passwordless doas/sudo override.
+    /// `Some(true)`  → append `permit nopass <name>` (or sudoers `NOPASSWD:`).
+    /// `Some(false)` → append `permit persist <name>` to force password even
+    ///                 when global `[sudo].require_password = false`.
+    /// `None` (default) → inherit global `[sudo].require_password`.
+    #[serde(default)]
+    pub passwordless_sudo: Option<bool>,
 }
 
 fn default_shell() -> String { "/bin/ash".into() }
@@ -91,6 +98,18 @@ impl Config {
         self.users.iter().find(|u| u.primary.unwrap_or(false))
             .or_else(|| self.users.first())
             .or_else(|| self.user.as_ref())
+    }
+
+    /// All configured users — `[[users]]` array first, then legacy `[user]`
+    /// if not already covered by name in the array.
+    pub fn all_users(&self) -> Vec<&UserConfig> {
+        let mut v: Vec<&UserConfig> = self.users.iter().collect();
+        if let Some(u) = self.user.as_ref() {
+            if !v.iter().any(|x| x.name == u.name) {
+                v.push(u);
+            }
+        }
+        v
     }
 }
 

@@ -57,6 +57,16 @@ timezone = "America/Buenos_Aires"
 [user]
 name = "admin"
 
+# Per-user passwordless doas/sudo override. Optional.
+#   true  → append `permit nopass <name>` to /etc/doas.conf (or `<name> ALL=(ALL)
+#           NOPASSWD: ALL` to /etc/sudoers.d/wheel when use_doas = false). The
+#           user can run `doas <cmd>` / `sudo <cmd>` without typing a password.
+#   false → append `permit persist <name>` (doas) / `<name> ALL=(ALL) PASSWD: ALL`
+#           (sudoers). Forces a password even if [sudo].require_password = false.
+#   omit  → inherit the global [sudo].require_password setting.
+# doas/sudoers are last-match-wins, so the per-user line overrides the wheel rule.
+# passwordless_sudo = false
+
 # Provide EXACTLY ONE of password_hash / password_plain.
 #
 # password_hash — SHA-512 crypt ($6$…). Generate with one of:
@@ -97,11 +107,13 @@ shell = "/bin/ash"
 # groups = ["wheel", "podman"]
 # ssh_keys = ["ssh-ed25519 AAAAC3Nz... alice@laptop"]
 # shell = "/bin/ash"
+# passwordless_sudo = true     # `doas <cmd>` / `sudo <cmd>` without password
 #
 # [[users]]
 # name = "bob"
 # password_plain = "ci-only"
 # groups = ["video"]
+# passwordless_sudo = false    # force password even if global says nopass
 
 
 # ── [sudo] ───────────────────────────────────────────────────────────────────
@@ -116,6 +128,7 @@ use_doas = true
 
 # Require password on every escalation. false → NOPASSWD-style rules. Audit
 # trails on doas show which user invoked which command either way.
+# Per-user override available via `passwordless_sudo` in [user] / [[users]].
 require_password = true
 
 # Extra rules appended to /etc/doas.d/user.conf (or /etc/sudoers.d/user when

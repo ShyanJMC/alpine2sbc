@@ -1498,14 +1498,29 @@ fn configure_via_chroot(
             body.push_str(rule);
             body.push('\n');
         }
+        // Per-user passwordless_sudo override. doas evaluates rules top-to-bottom
+        // and the LAST match wins, so per-user lines must come after the wheel
+        // rule above to take effect.
+        for u in config.all_users() {
+            match u.passwordless_sudo {
+                Some(true) => body.push_str(&format!("permit nopass {}\n", u.name)),
+                Some(false) => body.push_str(&format!("permit persist {}\n", u.name)),
+                None => {}
+            }
+        }
         append_file(rootfs, "etc/doas.conf", &body)?;
     } else {
         let nopasswd = if config.sudo.require_password { "" } else { " NOPASSWD:" };
-        write_file(
-            rootfs,
-            "etc/sudoers.d/wheel",
-            &format!("%wheel ALL=(ALL){} ALL\n", nopasswd),
-        )?;
+        let mut body = format!("%wheel ALL=(ALL){} ALL\n", nopasswd);
+        // Per-user override for sudoers — last matching line wins, same as doas.
+        for u in config.all_users() {
+            match u.passwordless_sudo {
+                Some(true) => body.push_str(&format!("{} ALL=(ALL) NOPASSWD: ALL\n", u.name)),
+                Some(false) => body.push_str(&format!("{} ALL=(ALL) PASSWD: ALL\n", u.name)),
+                None => {}
+            }
+        }
+        write_file(rootfs, "etc/sudoers.d/wheel", &body)?;
     }
 
     // Baseline OpenRC services required for a usable boot. Each `rc-update add` is
