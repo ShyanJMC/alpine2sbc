@@ -581,7 +581,14 @@ fn write_inittab(rootfs: &Path, console: &str, extra_cmdline: &str) -> Result<()
          #                                  not auto-mounted. Use `mountpoint -q` to\n\
          #                                  skip when already mounted (kernel + initramfs\n\
          #                                  may have done it).\n\
-         ::sysinit:/bin/sh -c 'mount -o remount,rw / 2>/dev/null; mountpoint -q /run || mount -t tmpfs -o rw,nosuid,nodev,mode=755,size=10% tmpfs /run; mountpoint -q /proc || mount -t proc -o rw,nosuid,nodev,noexec proc /proc; mountpoint -q /sys || mount -t sysfs -o rw,nosuid,nodev,noexec sysfs /sys; mountpoint -q /dev || mount -t devtmpfs -o rw,nosuid devtmpfs /dev'\n\
+         #   4. mount --make-rshared /    -> rootless podman REQUIRES the root mount\n\
+         #                                  to be a shared peer so its container mounts\n\
+         #                                  propagate. Without this every `podman run`\n\
+         #                                  prints `WARN \"/\" is not a shared mount`\n\
+         #                                  and ID-mapped mounts may silently miss.\n\
+         #                                  systemd boxes get this for free via\n\
+         #                                  systemd-fstab-generator; OpenRC does not.\n\
+         ::sysinit:/bin/sh -c 'mount -o remount,rw / 2>/dev/null; mountpoint -q /run || mount -t tmpfs -o rw,nosuid,nodev,mode=755,size=10% tmpfs /run; mountpoint -q /proc || mount -t proc -o rw,nosuid,nodev,noexec proc /proc; mountpoint -q /sys || mount -t sysfs -o rw,nosuid,nodev,noexec sysfs /sys; mountpoint -q /dev || mount -t devtmpfs -o rw,nosuid devtmpfs /dev; mount --make-rshared / 2>/dev/null'\n\
          ::sysinit:/bin/sh -c 'mkdir -p /var/log; date -u > /var/log/inittab-fired'\n\
          ::sysinit:/bin/sh -c 'echo \"=== sysinit @ $(date -u) ===\" >> /var/log/openrc-trace.log; /sbin/openrc sysinit >> /var/log/openrc-trace.log 2>&1; echo \"sysinit rc=$?\" >> /var/log/openrc-trace.log'\n\
          ::wait:/bin/sh -c 'echo \"=== boot @ $(date -u) ===\" >> /var/log/openrc-trace.log; /sbin/openrc boot >> /var/log/openrc-trace.log 2>&1; echo \"boot rc=$?\" >> /var/log/openrc-trace.log'\n\
@@ -1262,6 +1269,32 @@ fn configure_via_chroot(
         let (subuid, subgid) = crate::hardening::generate_subuid_subgid(&users_for_subid);
         write_file(rootfs, "etc/subuid", &subuid)?;
         write_file(rootfs, "etc/subgid", &subgid)?;
+
+        // shadow-uidmap's apk post-install hook is supposed to set
+        // capabilities on /usr/bin/newuidmap and /usr/bin/newgidmap
+        // (cap_setuid+ep, cap_setgid+ep). Under qemu-aarch64 user
+        // emulation inside bwrap that hook can fail silently, leaving
+        // both binaries with mode 0755 and no caps. Rootless podman
+        // then dies with:
+        //   newuidmap: Could not set caps
+        //   Error: cannot set up namespace using "/usr/bin/newuidmap":
+        //   should have setuid or have filecaps setuid: exit status 1
+        //
+        // Two ways to fix this on the booted image:
+        //   (a) chmod 4755 (setuid root). Universal — every fs preserves
+        //       the bit. mke2fs -d copies it across to the ext4 image.
+        //   (b) setcap cap_setuid,cap_setgid+ep. More precise but
+        //       depends on xattr preservation through the image build.
+        //
+        // We do BOTH. setcap first (preferred, podman/runc try it
+        // before falling back to setuid). chmod 4755 second as a
+        // belt-and-braces — if setcap silently failed under qemu, the
+        // setuid bit still rescues podman. Either path means podman
+        // works on first boot without operator intervention.
+        for bin in &["/usr/bin/newuidmap", "/usr/bin/newgidmap"] {
+            run_in_chroot(rootfs, &format!("setcap cap_setuid,cap_setgid+ep {} 2>/dev/null || true", bin)).ok();
+            run_in_chroot(rootfs, &format!("chmod 4755 {} 2>/dev/null || true", bin)).ok();
+        }
     }
 
     // Enable rc_logger so every init-script's stdout/stderr lands in
