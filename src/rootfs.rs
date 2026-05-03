@@ -1014,6 +1014,29 @@ fn configure_via_chroot(
         // iw — userspace tool for cfg80211 (channel scan, regdom, link info).
         // ~150 KiB. Pairs with wireless-regdb above.
         "iw",
+        // Firmware blobs. Drivers built in/out of the kernel only do half
+        // the work — every modern NIC + WiFi chip needs a vendor blob loaded
+        // at probe time. Without these the driver binds, claims the device,
+        // and then sits in a permanent NO-CARRIER / no-association state with
+        // a single `Direct firmware load for X failed with error -2` line in
+        // dmesg. The blobs are split across many `linux-firmware-*` Alpine
+        // packages so we install only what this hardware family needs:
+        //
+        //   linux-firmware-rtl_nic — RTL8125B firmware for the two on-PCIe
+        //     2.5GbE NICs. Without rtl_nic/rtl8125b-2.fw the PHY does not
+        //     train and `ip link` shows NO-CARRIER even with a cable.
+        //   linux-firmware-rtw89   — RTL8852BE WiFi 6 firmware (rtw8852be
+        //     fw + rfe_type variants). The 8852BE is on PCIe (10ec:b852).
+        //   linux-firmware-brcm    — Broadcom AP6275P/AP6256 SDIO firmware
+        //     blobs (cyfmac43752-sdio.* and friends). The M.2 E-key WiFi
+        //     slot uses a Broadcom chip on most OPi 5 Plus SKUs.
+        //   linux-firmware-other   — catch-all for misc devices (RTC, USB
+        //     dongles, fallback). Adds ~30 MiB but covers operator-hotplug
+        //     hardware.
+        "linux-firmware-rtl_nic",
+        "linux-firmware-rtw89",
+        "linux-firmware-brcm",
+        "linux-firmware-other",
     ];
     let mut all: Vec<String> = BASELINE.iter().map(|s| s.to_string()).collect();
     all.extend(config.packages.all_packages());
