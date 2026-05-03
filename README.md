@@ -125,6 +125,36 @@ Every image gets:
 - SIGINT / SIGTERM caught — between-phase guard (`bail_if_aborted`) bails the build with a clean error when Ctrl+C arrives between phase 3 (kernel) → 5 (rootfs) → 6 (image), instead of leaving the chroot in an indeterminate state.
 - Post-rootfs runtime healthcheck — `sshd -t`, `nft -c`, `getent`, `podman info`, and kernel-module probes run inside the chroot. Build aborts on a syntactically broken sshd config, missing wheel group, empty authorized_keys, or unparseable nftables ruleset — class of issues `verify_rootfs`'s static walk can't catch.
 
+### Networking shipped by default
+
+The image is configured for "plug a cable in and it just works" out of the box:
+
+- `NetworkManager` is the default network manager (`/etc/init.d/networkmanager` enabled in the `default` runlevel). On every wired NIC, NM auto-connects DHCP the moment a carrier appears — no `/etc/network/interfaces` edit required.
+- `nmtui` (curses UI) ships for interactive WiFi setup; `wpa_supplicant`, `iw`, `pciutils`, `ethtool` are installed for diagnostics.
+- `ifupdown-ng` is installed as an operator-reachable fallback (`/etc/init.d/networking` exists) but NOT enabled in any runlevel. Two managers on the same iface fight over carrier and IP; revert with `doas rc-update del networkmanager default && doas rc-update add networking boot && doas reboot`.
+- `/etc/resolv.conf` ships with operator-configured DNS first (from `[network.dns]` if any), then four public anycast fallbacks: 1.1.1.1 (Cloudflare), 1.1.1.2 (Cloudflare malware-blocking), 8.8.8.8, 8.8.4.4 (Google). Tail options `timeout:2 attempts:2 rotate single-request-reopen`.
+- `/etc/NetworkManager/conf.d/99-fallback-dns.conf` puts the same four anycasts in `[global-dns-domain-*] servers=...`. NM's default `dns=default` plugin appends them to whatever DHCP supplies, so resolution survives a DHCP server that hands out no DNS.
+- `ca-certificates` + `ca-certificates-bundle` ship pre-configured (cert.pem rebuilt deterministically in chroot to dodge qemu-emulated post-install-hook silent failures); `apk update` over HTTPS works on first boot.
+
+### NIC + WiFi drivers + firmware (Orange Pi 5 Plus)
+
+The board family fragment + BASELINE pin every driver and firmware blob the on-board radios need. No "you have to install firmware-X" step post-deploy:
+
+- **2.5GbE x2** (RTL8125B over PCIe) — `CONFIG_R8169=m`, `linux-firmware-rtl_nic` for `rtl_nic/rtl8125b-2.fw`.
+- **WiFi 6** (RTL8852BE over PCIe) — `CONFIG_RTW89_PCI=m`, `CONFIG_RTW89_8852BE=m`, `linux-firmware-rtw89`.
+- **WiFi/BT M.2 E-key** (AP6275P / Cypress over SDIO) — `CONFIG_BRCMFMAC=m` + `CONFIG_BRCMFMAC_SDIO=y`, `linux-firmware-brcm`.
+- **Catch-all** — `linux-firmware-other` (~30 MiB) covers operator-hotplug hardware (USB WiFi dongles, USB Ethernet adapters).
+
+### /usr/local/sbin/debug.sh — full system snapshot
+
+Every image ships a 80+-section diagnostic dumper at `/usr/local/sbin/debug.sh`. Auto-elevates via `doas`/`sudo`. Captures everything an offline reviewer needs to triage any class of bug — kernel config + load-bearing-symbol table, dmesg, mounts, full network state (NM + NICs + firmware load events + WiFi link), OpenRC + boot trace, modules + driver triage + modprobe attempts + PCI/USB→driver alias resolution, DT status, deferred probes, /var/log tails, eMMC/NVMe wear, cpufreq + thermal + regulators, memory pressure (PSI/slab/OOM), pstore (prior-boot crash dumps), containers + podman, capabilities + file-mode audit, initramfs cpio listing, U-Boot env, boot timing reconstruction, RAID/LVM/crypt, image-build self-check (which alpine2sbc-shipped files are missing). Output to `/info_debug.txt`, ~3-8 MiB.
+
+```sh
+doas /usr/local/sbin/debug.sh   # writes /info_debug.txt
+```
+
+The script is the canonical "paste this when anything is misbehaving" artifact: every confirmed fix in this builder adds a corresponding regression-check section so future operators (and future Claude instances) catch the same class of issue without an ad-hoc command sequence.
+
 ### Flash subcommand
 
 ```

@@ -1830,6 +1830,208 @@ section "80. Image-build self-check"
     done
 } >> "$OUT"
 
+section "81. Issue regression checklist (one-shot pass/fail per known bug)"
+# This section MUST grow each time a confirmed fix lands. The contract from
+# CLAUDE.md "Confirmed-fix debug-coverage rule": every user-confirmed fix
+# adds a check here that surfaces the original symptom on a future image.
+#
+# Format per line: `pass|FAIL  <ID> — <one-line summary>` followed by an
+# indented evidence/why line when FAIL. Pass = the fix is in effect on this
+# image; FAIL = the fix regressed (or never landed in this build).
+{
+    echo "--- regression checks ---"
+
+    # ── verify_rootfs inittab matcher accepts sh-wrapped openrc lines ──
+    # Original symptom: phase-5 build failed with "/etc/inittab missing
+    # line for openrc sysinit runlevel" even though wrapped lines were
+    # present. This checks the runtime artifact has the wrapped form.
+    if grep -qE "^::sysinit:.*openrc sysinit" /etc/inittab 2>/dev/null; then
+        echo "  pass  inittab-openrc-sysinit-line — '::sysinit:' line invokes 'openrc sysinit'"
+    else
+        echo "  FAIL  inittab-openrc-sysinit-line — no ::sysinit line invokes openrc sysinit"
+    fi
+    if grep -qE "^::wait:.*openrc boot" /etc/inittab 2>/dev/null && \
+       grep -qE "^::wait:.*openrc default" /etc/inittab 2>/dev/null; then
+        echo "  pass  inittab-openrc-wait-lines — boot + default wait lines present"
+    else
+        echo "  FAIL  inittab-openrc-wait-lines — boot or default wait line missing"
+    fi
+
+    # ── early-mount line: rw / + tmpfs /run + proc/sys/dev + rshared / ──
+    # Original symptom: rc-status fails 'mkdir /run/openrc: Read-only fs',
+    # /var/log/inittab-fired sentinel missing. Symptom 2: podman warns
+    # '/' is not a shared mount.
+    rootmnt=$(awk '$2=="/" {print $4; exit}' /proc/mounts 2>/dev/null)
+    case "$rootmnt" in
+        *rw,*|rw,*|rw|*,rw|*,rw,*) echo "  pass  rootfs-rw — / is mounted rw" ;;
+        *) echo "  FAIL  rootfs-rw — / mount opts: $rootmnt (expected rw)" ;;
+    esac
+    if mountpoint -q /run; then
+        echo "  pass  run-tmpfs — /run is its own mount (likely tmpfs)"
+    else
+        echo "  FAIL  run-tmpfs — /run is NOT a separate mount (openrc will fail)"
+    fi
+    # rshared check — /proc/self/mountinfo shared:N = shared peer group.
+    if awk '$5=="/" && /shared:/ {found=1; exit} END{exit !found}' /proc/self/mountinfo 2>/dev/null; then
+        echo "  pass  rootfs-shared — / is a shared mount (rootless podman OK)"
+    else
+        echo "  FAIL  rootfs-shared — / is NOT shared (rootless podman warns)"
+    fi
+    if [ -f /var/log/inittab-fired ]; then
+        echo "  pass  inittab-sentinel — /var/log/inittab-fired exists"
+    else
+        echo "  FAIL  inittab-sentinel — sentinel missing (busybox-init may not have read inittab)"
+    fi
+
+    # ── R8169 driver pinned ──
+    cfg=$(ls /boot/config-* 2>/dev/null | head -1)
+    if [ -n "$cfg" ]; then
+        if grep -qE '^CONFIG_R8169=[ym]$' "$cfg"; then
+            echo "  pass  rtl8125-driver — CONFIG_R8169 is built (=y or =m)"
+        else
+            echo "  FAIL  rtl8125-driver — CONFIG_R8169 not built; RTL8125 NICs unbound"
+        fi
+        if grep -qE '^CONFIG_RTW89_8852BE=[ym]$' "$cfg"; then
+            echo "  pass  rtl8852be-driver — CONFIG_RTW89_8852BE built"
+        else
+            echo "  FAIL  rtl8852be-driver — CONFIG_RTW89_8852BE not built; PCIe WiFi 6 unbound"
+        fi
+        if grep -qE '^CONFIG_BRCMFMAC=[ym]$' "$cfg" && grep -q '^CONFIG_BRCMFMAC_SDIO=y' "$cfg"; then
+            echo "  pass  brcmfmac-sdio — BRCMFMAC + BRCMFMAC_SDIO both pinned"
+        else
+            echo "  FAIL  brcmfmac-sdio — Broadcom SDIO WiFi support not built; AP6275P unbound"
+        fi
+    else
+        echo "  skip  kernel-config-checks — /boot/config-* not present"
+    fi
+
+    # ── firmware blobs present ──
+    # Use a `find` glob instead of bash-only `compgen` so the check works
+    # under busybox sh too. Vendor sometimes ships variants (e.g.
+    # rtl8125b-1.fw vs rtl8125b-2.fw); `${fw%.*}` strips the trailing
+    # extension and we glob the prefix.
+    for fw in rtl_nic/rtl8125b-2.fw rtw89/rtw8852be_fw.bin; do
+        prefix=${fw%.*}
+        if [ -e "/lib/firmware/$fw" ] || \
+           find "/lib/firmware/$(dirname "$fw")" -maxdepth 1 -name "$(basename "$prefix")*" 2>/dev/null | grep -q .; then
+            echo "  pass  firmware-blob — /lib/firmware/$fw (or sibling) present"
+        else
+            echo "  FAIL  firmware-blob — /lib/firmware/$fw missing; driver loads but device fails"
+        fi
+    done
+    # brcmfmac firmware: blob name varies per chip (cyfmac43752-sdio.*, etc.).
+    if find /lib/firmware/brcm -maxdepth 1 -name 'cyfmac*' -o -name 'brcmfmac*' 2>/dev/null | grep -q .; then
+        echo "  pass  firmware-brcm — /lib/firmware/brcm/cyfmac*/brcmfmac* present"
+    else
+        echo "  FAIL  firmware-brcm — no brcmfmac firmware blobs; SDIO WiFi will not associate"
+    fi
+
+    # ── NetworkManager is the default manager ──
+    if [ -L /etc/runlevels/default/networkmanager ] || [ -e /etc/runlevels/default/networkmanager ]; then
+        echo "  pass  nm-default-manager — networkmanager registered in default runlevel"
+    else
+        echo "  FAIL  nm-default-manager — NM not in default runlevel"
+    fi
+    if [ -e /etc/runlevels/boot/networking ]; then
+        echo "  FAIL  ifupdown-disabled — 'networking' STILL in boot runlevel (will fight NM)"
+    else
+        echo "  pass  ifupdown-disabled — 'networking' (ifupdown-ng) not in boot runlevel"
+    fi
+
+    # ── public DNS fallback present ──
+    for ns in 1.1.1.1 1.1.1.2 8.8.8.8 8.8.4.4; do
+        if grep -qE "^nameserver[[:space:]]+$ns" /etc/resolv.conf 2>/dev/null; then
+            echo "  pass  fallback-dns-$ns — present in /etc/resolv.conf"
+        else
+            echo "  FAIL  fallback-dns-$ns — missing from /etc/resolv.conf"
+        fi
+    done
+    if [ -f /etc/NetworkManager/conf.d/99-fallback-dns.conf ] && \
+       grep -q "1.1.1.1" /etc/NetworkManager/conf.d/99-fallback-dns.conf 2>/dev/null; then
+        echo "  pass  nm-fallback-dns-conf — NM global-dns-domain conf shipped"
+    else
+        echo "  FAIL  nm-fallback-dns-conf — NM fallback DNS conf missing"
+    fi
+
+    # ── ca-certificates ──
+    if [ -s /etc/ssl/cert.pem ]; then
+        anchors=$(grep -c -- '-----BEGIN CERTIFICATE-----' /etc/ssl/cert.pem 2>/dev/null)
+        if [ "${anchors:-0}" -gt 50 ]; then
+            echo "  pass  ca-cert-bundle — /etc/ssl/cert.pem populated (${anchors} anchors)"
+        else
+            echo "  FAIL  ca-cert-bundle — /etc/ssl/cert.pem present but only ${anchors:-0} anchors"
+        fi
+    else
+        echo "  FAIL  ca-cert-bundle — /etc/ssl/cert.pem missing or empty (apk over HTTPS will fail)"
+    fi
+
+    # ── podman: setuid/caps on newuidmap / newgidmap ──
+    for bin in /usr/bin/newuidmap /usr/bin/newgidmap; do
+        if [ ! -x "$bin" ]; then
+            echo "  skip  ${bin##*/}-perms — not installed (podman not deployed?)"
+            continue
+        fi
+        mode=$(stat -c %a "$bin" 2>/dev/null)
+        suid=0
+        case "$mode" in 4*) suid=1 ;; esac
+        cap=""
+        if command -v getcap >/dev/null 2>&1; then
+            cap=$(getcap "$bin" 2>/dev/null)
+        fi
+        if [ "$suid" = 1 ] || [ -n "$cap" ]; then
+            echo "  pass  ${bin##*/}-perms — mode=$mode caps='$cap' (rootless podman ready)"
+        else
+            echo "  FAIL  ${bin##*/}-perms — mode=$mode caps='$cap' (rootless podman will error)"
+        fi
+    done
+
+    # ── kernel modules-staging cleanup landed (verify orphan KO not present) ──
+    # Sentinel: r8169 firmware-load failure with no driver — would imply
+    # an orphan from a previous =m→=n flip. Not deterministic without prior
+    # build state, so we just sanity-check that lsmod entries match present
+    # .ko files (orphan entries with no .ko file under /lib/modules/<ver>/
+    # would indicate a stale modules.dep / modules tarball).
+    orphan=0
+    while read -r m _rest; do
+        [ -z "$m" ] && continue
+        if ! find "/lib/modules/$(uname -r)/" -name "${m}.ko*" 2>/dev/null | grep -q .; then
+            # Some modules are built-in (no .ko) and lsmod still shows them
+            # as 0-size loaded entries — not orphans. Filter against
+            # modules.builtin.
+            if ! grep -qE "/${m}\.ko" "/lib/modules/$(uname -r)/modules.builtin" 2>/dev/null; then
+                orphan=$((orphan + 1))
+            fi
+        fi
+    done <<EOF_LSMOD
+$(lsmod 2>/dev/null | tail -n +2)
+EOF_LSMOD
+    if [ "$orphan" = 0 ]; then
+        echo "  pass  modules-no-orphan — every loaded module has a matching .ko or modules.builtin entry"
+    else
+        echo "  FAIL  modules-no-orphan — $orphan loaded modules have no matching .ko (modules tarball stale?)"
+    fi
+
+    # ── Kernel build ran fresh: check timestamp of vmlinuz vs config ──
+    # If /boot/vmlinuz-* is older than /boot/config-* by a wide margin the
+    # build's "Kernel already built — skipping" early-return regressed.
+    vmlinuz=$(ls -t /boot/vmlinuz-* 2>/dev/null | head -1)
+    if [ -n "$vmlinuz" ] && [ -n "$cfg" ]; then
+        v_ts=$(stat -c %Y "$vmlinuz" 2>/dev/null)
+        c_ts=$(stat -c %Y "$cfg" 2>/dev/null)
+        if [ -n "$v_ts" ] && [ -n "$c_ts" ]; then
+            delta=$((v_ts - c_ts))
+            # Fail if vmlinuz is more than 1 hour OLDER than its config —
+            # would suggest the kernel was not rebuilt after the last
+            # fragment edit.
+            if [ "$delta" -lt -3600 ]; then
+                echo "  FAIL  kernel-fresh — vmlinuz is ${delta}s older than its /boot/config-* (skip-rebuild bug?)"
+            else
+                echo "  pass  kernel-fresh — vmlinuz mtime within 1h of /boot/config-* mtime"
+            fi
+        fi
+    fi
+} >> "$OUT"
+
 # Final size + permissions hint.
 {
     echo
