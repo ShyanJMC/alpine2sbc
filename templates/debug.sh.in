@@ -1818,6 +1818,9 @@ section "80. Image-build self-check"
         /etc/conf.d/nftables \
         /etc/mkinitfs/mkinitfs.conf \
         /etc/mkinitfs/features.d/rockchip-pcie.modules \
+        /etc/NetworkManager/conf.d/99-fallback-dns.conf \
+        /etc/ssl/cert.pem \
+        /usr/bin/python3 \
         /etc/build.lock \
         /boot/build.lock; do
         if [ -e "$f" ]; then
@@ -1951,6 +1954,15 @@ section "81. Issue regression checklist (one-shot pass/fail per known bug)"
         echo "  pass  nm-fallback-dns-conf — NM global-dns-domain conf shipped"
     else
         echo "  FAIL  nm-fallback-dns-conf — NM fallback DNS conf missing"
+    fi
+
+    # ── ansible-managed-node readiness: python3 present at the path
+    # `ansible_python_interpreter` defaults to ──
+    if [ -x /usr/bin/python3 ]; then
+        pyver=$(/usr/bin/python3 --version 2>&1 | awk '{print $2}')
+        echo "  pass  ansible-python — /usr/bin/python3 present (v$pyver)"
+    else
+        echo "  FAIL  ansible-python — /usr/bin/python3 missing; ansible plays will fail at gather-facts"
     fi
 
     # ── ca-certificates ──

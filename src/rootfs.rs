@@ -1126,6 +1126,19 @@ fn configure_via_chroot(
         "linux-firmware-rtw89",
         "linux-firmware-brcm",
         "linux-firmware-other",
+        // python3 — required when this image is the managed node for an
+        // Ansible control machine. Ansible runs by ssh-ing in and invoking
+        // a Python interpreter on the target (`ansible_python_interpreter`
+        // defaults to `/usr/bin/python3`). Without python3 installed,
+        // every play fails at the gather-facts stage with
+        //   /bin/sh: /usr/bin/python3: not found
+        // Alpine's `python3` package is ~50 MiB but pulls only the stdlib;
+        // pip / setuptools / wheel are NOT included (the operator can apk
+        // add `py3-pip` post-deploy if their roles need pure-Python deps).
+        // Most Ansible builtin modules use only stdlib, so this is enough
+        // for `apt`, `service`, `copy`, `template`, `command`, `shell`,
+        // `setup`, etc. on a managed node.
+        "python3",
     ];
     let mut all: Vec<String> = BASELINE.iter().map(|s| s.to_string()).collect();
     all.extend(config.packages.all_packages());
