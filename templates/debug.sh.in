@@ -1350,6 +1350,486 @@ if command -v cryptsetup >/dev/null 2>&1; then
     } >> "$OUT"
 fi
 
+section "53. Firmware loader runtime state"
+# Map every "Direct firmware load for X failed/succeeded" dmesg line back
+# to the requesting driver and the path that was searched. Catches the
+# rtl_nic/rtl8125b-2.fw / brcm/cyfmac43752-sdio.* / rtw89/rtw8852be.fw.bin
+# class of bug where the driver loads but the device never finishes init.
+{
+    echo "--- dmesg firmware load events (success + failure) ---"
+    dmesg 2>/dev/null | grep -iE 'firmware|fw_loader|microcode' | sed 's/^/  /'
+} >> "$OUT"
+cap ls /sys/class/firmware/
+cap cat /sys/class/firmware/timeout
+catf /sys/module/firmware_class/parameters/path
+{
+    echo "--- /lib/firmware inventory (size + count by vendor dir) ---"
+    if [ -d /lib/firmware ]; then
+        find /lib/firmware -maxdepth 1 -mindepth 1 -type d 2>/dev/null | while read d; do
+            n=$(basename "$d")
+            files=$(find "$d" -type f 2>/dev/null | wc -l)
+            sz=$(du -sh "$d" 2>/dev/null | awk '{print $1}')
+            printf "  %-25s files=%-6s size=%s\n" "$n" "$files" "$sz"
+        done
+        # Top-level files (vendor-less blobs).
+        nf=$(find /lib/firmware -maxdepth 1 -type f 2>/dev/null | wc -l)
+        printf "  (top-level)               files=%s\n" "$nf"
+        echo "  total-tree:"
+        du -sh /lib/firmware 2>/dev/null | sed 's/^/    /'
+    else
+        echo "  (/lib/firmware does not exist)"
+    fi
+} >> "$OUT"
+
+section "54. Filesystems registered + supported magic"
+catf /proc/filesystems
+{
+    echo "--- mounted filesystem types in use (uniq) ---"
+    awk '{print $3}' /proc/mounts 2>/dev/null | sort -u | sed 's/^/  /'
+} >> "$OUT"
+
+section "55. zram + zswap + swap state"
+catf /proc/swaps
+catf /sys/module/zswap/parameters/enabled
+catf /sys/module/zswap/parameters/compressor
+catf /sys/module/zswap/parameters/zpool
+{
+    echo "--- /sys/block/zram* ---"
+    for z in /sys/block/zram*; do
+        [ -d "$z" ] || continue
+        echo "[$(basename "$z")]"
+        for f in disksize comp_algorithm orig_data_size compr_data_size mem_used_total; do
+            [ -r "$z/$f" ] && printf "  %-20s = %s\n" "$f" "$(cat "$z/$f" 2>/dev/null)"
+        done
+    done
+} >> "$OUT"
+
+section "56. PCI capability + config-space dump"
+# Per-device first 256 bytes of config space + selected capability indices.
+# config-space is the source of truth for everything lspci -vv parses; this
+# captures it even when lspci/pciutils is absent.
+{
+    echo "--- /sys/bus/pci/devices/*/config (first 64 bytes hex) ---"
+    for d in /sys/bus/pci/devices/*; do
+        [ -r "$d/config" ] || continue
+        n=$(basename "$d")
+        echo "[$n]"
+        head -c 64 "$d/config" 2>/dev/null | od -An -t x1 -v | head -4 | sed 's/^/  /'
+    done
+} >> "$OUT"
+{
+    echo "--- PCIe BAR + IRQ assignment ---"
+    for d in /sys/bus/pci/devices/*; do
+        n=$(basename "$d")
+        irq=$(cat "$d/irq" 2>/dev/null)
+        msi=$(cat "$d/msi_irqs"/* 2>/dev/null | tr '\n' ',' | sed 's/,$//')
+        printf "  %s irq=%s msi_irqs=%s\n" "$n" "${irq:-?}" "${msi:-(none)}"
+    done
+} >> "$OUT"
+
+section "57. Interrupt affinity + softirqs"
+catf /proc/softirqs
+{
+    echo "--- /proc/irq/<n>/smp_affinity_list per active IRQ ---"
+    for irq in /proc/irq/[0-9]*; do
+        [ -d "$irq" ] || continue
+        n=$(basename "$irq")
+        actions=$(ls "$irq" 2>/dev/null | grep -vE '^(affinity_hint|effective_affinity|effective_affinity_list|node|smp_affinity|smp_affinity_list|spurious)$' | tr '\n' ',' | sed 's/,$//')
+        # Skip IRQs with no driver (no actions registered).
+        [ -z "$actions" ] && continue
+        aff=$(cat "$irq/smp_affinity_list" 2>/dev/null)
+        eff=$(cat "$irq/effective_affinity_list" 2>/dev/null)
+        printf "  irq=%-5s aff=%-12s eff=%-12s drivers=%s\n" "$n" "${aff:-?}" "${eff:-?}" "$actions"
+    done
+} >> "$OUT"
+
+section "58. DRM connectors + EDID"
+# Per-DRM-connector EDID dump. Useful for "HDMI works on screen A but not
+# B" — different EDIDs surface different failing modes. Hex output lets
+# the operator paste into edid-decode externally if needed.
+{
+    echo "--- /sys/class/drm/*/edid (head 256 bytes hex) ---"
+    for c in /sys/class/drm/card*-*; do
+        [ -d "$c" ] || continue
+        n=$(basename "$c")
+        edid="$c/edid"
+        if [ -s "$edid" ]; then
+            echo "[$n]"
+            head -c 256 "$edid" 2>/dev/null | od -An -t x1 -v | head -8 | sed 's/^/  /'
+            # If edid-decode is installed, surface the parsed monitor name +
+            # preferred mode in addition to the hex.
+            if command -v edid-decode >/dev/null 2>&1; then
+                echo "  (edid-decode):"
+                edid-decode < "$edid" 2>/dev/null | grep -E 'Manufacturer|Model|Display Product Name|Detailed Timing' | head -10 | sed 's/^/    /'
+            fi
+        else
+            echo "[$n] (no EDID — disconnected or non-HDMI)"
+        fi
+    done
+} >> "$OUT"
+# Modeset state from debugfs (kernel must have CONFIG_DEBUG_FS=y).
+{
+    echo "--- /sys/kernel/debug/dri/<n>/state (head 80 lines) ---"
+    for s in /sys/kernel/debug/dri/*/state; do
+        [ -r "$s" ] || continue
+        echo "[$s]"
+        head -80 "$s" 2>/dev/null | sed 's/^/  /'
+    done
+} >> "$OUT"
+
+section "59. TPM state (if any)"
+cap ls -la /sys/class/tpm/
+for t in /sys/class/tpm/tpm*; do
+    [ -d "$t" ] || continue
+    n=$(basename "$t")
+    echo "[$n]" >> "$OUT"
+    for f in tpm_version_major active enabled owned temp_deactivated description durations timeouts; do
+        [ -r "$t/$f" ] && printf "  %-20s = %s\n" "$f" "$(cat "$t/$f" 2>/dev/null)" >> "$OUT"
+    done
+done
+if command -v tpm2_getcap >/dev/null 2>&1; then
+    cap tpm2_getcap properties-fixed
+fi
+
+section "60. eBPF state"
+catf /sys/kernel/debug/bpf
+if command -v bpftool >/dev/null 2>&1; then
+    cap bpftool prog show
+    cap bpftool map show
+    cap bpftool link show
+    cap bpftool net show
+fi
+catf /proc/sys/kernel/unprivileged_bpf_disabled
+catf /proc/sys/net/core/bpf_jit_enable
+catf /proc/sys/net/core/bpf_jit_harden
+
+section "61. Kernel symbols / per-module export count"
+# Sample of /proc/kallsyms (head only — the file is huge and 99% noise).
+# Useful for "is symbol X exported in this kernel" without booting QEMU
+# elsewhere.
+{
+    echo "--- /proc/kallsyms head ---"
+    head -30 /proc/kallsyms 2>/dev/null | sed 's/^/  /'
+    echo "  ..."
+    echo "  total symbols: $(wc -l < /proc/kallsyms 2>/dev/null)"
+} >> "$OUT"
+{
+    echo "--- per-module symbol count (top 30 by symbols) ---"
+    if [ -r /proc/kallsyms ]; then
+        awk 'NF==4 { count[$4]++ } END { for (k in count) print count[k], k }' \
+            /proc/kallsyms 2>/dev/null | sort -nr | head -30 | sed 's/^/  /'
+    fi
+} >> "$OUT"
+
+section "62. dma-buf / dma-heap state"
+catf /sys/kernel/debug/dma_buf/bufinfo
+{
+    echo "--- /dev/dma_heap ---"
+    ls -la /dev/dma_heap 2>/dev/null | sed 's/^/  /'
+} >> "$OUT"
+
+section "63. NUMA + mempolicy"
+cap numactl --hardware 2>/dev/null
+catf /proc/sys/vm/numa_stat
+catf /sys/devices/system/node/online
+
+section "64. Process scheduler / sched_debug"
+catf /proc/schedstat
+{
+    echo "--- /proc/sched_debug head 200 ---"
+    head -200 /proc/sched_debug 2>/dev/null | sed 's/^/  /'
+} >> "$OUT"
+catf /proc/sys/kernel/sched_rt_runtime_us
+catf /proc/sys/kernel/sched_rt_period_us
+catf /proc/sys/kernel/sched_autogroup_enabled
+
+section "65. hrtimer + timer_list"
+{
+    echo "--- /proc/timer_list head 200 ---"
+    head -200 /proc/timer_list 2>/dev/null | sed 's/^/  /'
+} >> "$OUT"
+{
+    echo "--- /sys/class/clocksource ---"
+    for c in /sys/devices/system/clocksource/*; do
+        [ -d "$c" ] || continue
+        echo "[$(basename "$c")]"
+        for f in current_clocksource available_clocksource; do
+            [ -r "$c/$f" ] && printf "  %-25s = %s\n" "$f" "$(cat "$c/$f" 2>/dev/null)"
+        done
+    done
+} >> "$OUT"
+
+section "66. virtio + paravirt"
+cap ls /sys/bus/virtio/devices/
+{
+    echo "--- /sys/bus/virtio/devices/<n>/{status,features,modalias} ---"
+    for v in /sys/bus/virtio/devices/*; do
+        [ -d "$v" ] || continue
+        echo "[$(basename "$v")]"
+        for f in status features modalias; do
+            [ -r "$v/$f" ] && printf "  %-15s = %s\n" "$f" "$(cat "$v/$f" 2>/dev/null)"
+        done
+    done
+} >> "$OUT"
+
+section "67. Per-process namespace inheritance map"
+# For each PID, read /proc/<pid>/ns/* and group by inode. Captures
+# containers/jails — every podman container shows up as a distinct
+# {pid,net,mnt,uts,ipc} ns set.
+{
+    echo "--- ns inode per process (top 25 by combined ns delta from pid 1) ---"
+    declare_ns() {
+        for ns in cgroup ipc mnt net pid time user uts; do
+            ino=$(readlink "/proc/$1/ns/$ns" 2>/dev/null | grep -oE '[0-9]+')
+            printf "%s:%s " "$ns" "${ino:-?}"
+        done
+    }
+    init_ns=$(declare_ns 1)
+    echo "  PID-1 baseline: $init_ns"
+    diff_count=0
+    for d in /proc/[0-9]*; do
+        pid=$(basename "$d")
+        [ "$pid" = "1" ] && continue
+        cur=$(declare_ns "$pid")
+        [ "$cur" = "$init_ns" ] && continue
+        comm=$(cat "$d/comm" 2>/dev/null)
+        echo "  pid=$pid comm=$comm"
+        echo "    $cur"
+        diff_count=$((diff_count + 1))
+        [ "$diff_count" -ge 25 ] && break
+    done
+    [ "$diff_count" = 0 ] && echo "  (no processes outside PID-1 namespace)"
+} >> "$OUT"
+
+section "68. NFS / network filesystem state"
+cap ls /proc/fs/nfs/ 2>/dev/null
+catf /proc/fs/nfsfs/servers
+catf /proc/fs/nfsfs/volumes
+cap mount -t nfs,nfs4,cifs,smbfs,fuse 2>&1
+{
+    echo "--- /etc/exports ---"
+    [ -r /etc/exports ] && cat /etc/exports || echo "(absent)"
+} >> "$OUT"
+
+section "69. SCSI / block ID inquiry"
+{
+    echo "--- /sys/class/scsi_host ---"
+    ls -la /sys/class/scsi_host 2>/dev/null | sed 's/^/  /'
+} >> "$OUT"
+{
+    echo "--- /sys/class/scsi_disk + /sys/class/scsi_device ---"
+    for d in /sys/class/scsi_disk/* /sys/class/scsi_device/*; do
+        [ -d "$d" ] || continue
+        echo "[$(basename "$d")]"
+        for f in vendor model rev type state; do
+            for path in "$d/device/$f" "$d/$f"; do
+                if [ -r "$path" ]; then
+                    printf "  %-12s = %s\n" "$f" "$(cat "$path" 2>/dev/null)"
+                    break
+                fi
+            done
+        done
+    done
+} >> "$OUT"
+
+section "70. TCP/UDP queue depth + memory"
+{
+    echo "--- ss -tem (TCP, memory + extended) ---"
+    if command -v ss >/dev/null 2>&1; then
+        ss -tem 2>/dev/null | head -50 | sed 's/^/  /'
+    fi
+} >> "$OUT"
+catf /proc/sys/net/core/rmem_default
+catf /proc/sys/net/core/rmem_max
+catf /proc/sys/net/core/wmem_default
+catf /proc/sys/net/core/wmem_max
+catf /proc/sys/net/core/somaxconn
+catf /proc/sys/net/ipv4/tcp_mem
+catf /proc/sys/net/ipv4/tcp_rmem
+catf /proc/sys/net/ipv4/tcp_wmem
+catf /proc/sys/net/ipv4/tcp_congestion_control
+catf /proc/sys/net/ipv4/tcp_available_congestion_control
+
+section "71. Kernel hardening / instrumentation status"
+{
+    echo "--- LSM + hardening config ---"
+    for f in /sys/kernel/security/lsm \
+             /sys/kernel/security/lockdown \
+             /proc/sys/kernel/yama/ptrace_scope \
+             /proc/sys/kernel/perf_event_paranoid \
+             /proc/sys/kernel/kptr_restrict \
+             /proc/sys/kernel/dmesg_restrict \
+             /proc/sys/kernel/randomize_va_space \
+             /proc/sys/fs/protected_hardlinks \
+             /proc/sys/fs/protected_symlinks \
+             /proc/sys/fs/protected_fifos \
+             /proc/sys/fs/protected_regular \
+             /proc/sys/kernel/unprivileged_bpf_disabled \
+             /proc/sys/kernel/unprivileged_userns_clone \
+             /proc/sys/user/max_user_namespaces; do
+        if [ -r "$f" ]; then
+            printf "  %-50s = %s\n" "$f" "$(cat "$f" 2>/dev/null)"
+        fi
+    done
+} >> "$OUT"
+# KASAN/KFENCE/UBSAN instrumentation only present when the kernel was
+# built with the matching CONFIG. /sys/kernel/debug/kfence/stats
+# captures live KFENCE state.
+catf /sys/kernel/debug/kfence/stats
+
+section "72. dmesg flood / drop indicators"
+catf /proc/sys/kernel/printk
+catf /proc/sys/kernel/printk_ratelimit
+catf /proc/sys/kernel/printk_ratelimit_burst
+{
+    echo "--- ratelimit / drop markers in dmesg ---"
+    dmesg 2>/dev/null | grep -iE 'callback|callbacks suppressed|ratelimit|dropped' | sed 's/^/  /' | head -30
+} >> "$OUT"
+
+section "73. udev coldplug + post-rules verification"
+# Manual coldplug trigger captures the result of running `udevadm trigger
+# --type=devices --action=add` against the current /sys tree. Useful when
+# a rule is in place but the device existed before the rule loaded.
+cap udevadm trigger --type=devices --action=add --dry-run 2>&1
+{
+    echo "--- udevadm monitor --kernel --udev (background sample, 2s) ---"
+    if command -v udevadm >/dev/null 2>&1; then
+        timeout 2 udevadm monitor --kernel --udev 2>&1 | head -50 | sed 's/^/  /' || true
+    fi
+} >> "$OUT"
+
+section "74. Recently-modified /etc files"
+# Files in /etc edited after the firstboot.log timestamp often surface
+# operator changes the operator forgot they made.
+{
+    echo "--- /etc files modified after /var/log/firstboot.log ---"
+    if [ -f /var/log/firstboot.log ]; then
+        find /etc -type f -newer /var/log/firstboot.log 2>/dev/null \
+            | head -50 | sed 's/^/  /'
+    else
+        echo "  (no /var/log/firstboot.log — skipped)"
+    fi
+} >> "$OUT"
+{
+    echo "--- /etc files in last 24h ---"
+    find /etc -type f -mtime -1 2>/dev/null | head -50 | sed 's/^/  /'
+} >> "$OUT"
+
+section "75. Kernel debugfs inventory"
+# A quick survey of /sys/kernel/debug top-level dirs — points the operator
+# at the relevant debugfs path for deeper investigation in a follow-up.
+cap mount | grep debugfs
+{
+    echo "--- /sys/kernel/debug top-level (depth 1) ---"
+    ls -la /sys/kernel/debug/ 2>/dev/null | head -40 | sed 's/^/  /'
+} >> "$OUT"
+
+section "76. WireGuard + VPN state"
+if command -v wg >/dev/null 2>&1; then
+    cap wg show all
+    cap wg show all dump
+fi
+cap ls /etc/wireguard/
+{
+    echo "--- /sys/class/net/<wg|tun|tap> ---"
+    for n in /sys/class/net/wg* /sys/class/net/tun* /sys/class/net/tap*; do
+        [ -d "$n" ] || continue
+        echo "[$(basename "$n")]"
+        for f in operstate carrier mtu address; do
+            [ -r "$n/$f" ] && printf "  %-15s = %s\n" "$f" "$(cat "$n/$f" 2>/dev/null)"
+        done
+    done
+} >> "$OUT"
+
+section "77. Container network state (podman + bridge)"
+if command -v podman >/dev/null 2>&1; then
+    cap podman network ls
+    cap podman network inspect podman 2>&1 | head -40
+fi
+{
+    echo "--- /sys/class/net/(cni|veth|docker|podman)* ---"
+    for n in /sys/class/net/cni* /sys/class/net/veth* /sys/class/net/docker* /sys/class/net/podman* /sys/class/net/br-*; do
+        [ -d "$n" ] || continue
+        echo "[$(basename "$n")]"
+        for f in operstate carrier address master; do
+            v=$(cat "$n/$f" 2>/dev/null)
+            [ -n "$v" ] && printf "  %-15s = %s\n" "$f" "$v"
+        done
+    done
+} >> "$OUT"
+
+section "78. Filesystem quotas + extended attributes audit"
+cap repquota -a 2>/dev/null
+{
+    echo "--- security xattrs on key files ---"
+    for f in /etc/passwd /etc/shadow /etc/sudoers /etc/doas.conf \
+             /usr/bin/doas /usr/bin/sudo /bin/busybox /sbin/openrc; do
+        [ -e "$f" ] || continue
+        if command -v getfattr >/dev/null 2>&1; then
+            xattr=$(getfattr -d -m '.*' "$f" 2>/dev/null | grep -v '^#' | tr '\n' ' ')
+            [ -n "$xattr" ] && printf "  %-30s -> %s\n" "$f" "$xattr"
+        fi
+        if command -v getcap >/dev/null 2>&1; then
+            cap=$(getcap "$f" 2>/dev/null)
+            [ -n "$cap" ] && printf "  %-30s -> %s\n" "$f" "$cap"
+        fi
+    done
+} >> "$OUT"
+
+section "79. /sys + /proc one-shot health checklist"
+# Compact pass/fail for "did the kernel mount everything it needed at
+# boot". One file path per row, OK / FAIL.
+{
+    echo "--- /sys + /proc + /run essential paths ---"
+    for path in /proc /sys /dev /run /tmp /var/log \
+                /sys/firmware/devicetree/base \
+                /sys/kernel/debug \
+                /sys/fs/cgroup \
+                /sys/fs/pstore \
+                /dev/shm \
+                /dev/pts; do
+        if [ -e "$path" ]; then
+            mounted=$(awk -v p="$path" '$2==p {print $3; exit}' /proc/mounts 2>/dev/null)
+            printf "  OK    %-40s mount=%s\n" "$path" "${mounted:-(dir only)}"
+        else
+            printf "  FAIL  %-40s (does not exist)\n" "$path"
+        fi
+    done
+} >> "$OUT"
+
+section "80. Image-build self-check"
+# Cross-check the contract this image was built against. If files marked
+# REQUIRED in CLAUDE.md (firstboot service, debug.sh, hardened sshd_config)
+# are missing, surface that here so an operator does not chase a
+# downstream symptom.
+{
+    echo "--- alpine2sbc-deployed file inventory ---"
+    for f in \
+        /etc/init.d/firstboot \
+        /usr/local/sbin/firstboot.sh \
+        /usr/local/sbin/debug.sh \
+        /etc/inittab \
+        /etc/securetty \
+        /etc/sysctl.d/99-sbc-builder-security.conf \
+        /etc/sysctl.d/99-sbc-builder-containers.conf \
+        /etc/login.defs \
+        /etc/issue \
+        /etc/nftables.nft \
+        /etc/conf.d/nftables \
+        /etc/mkinitfs/mkinitfs.conf \
+        /etc/mkinitfs/features.d/rockchip-pcie.modules \
+        /etc/build.lock \
+        /boot/build.lock; do
+        if [ -e "$f" ]; then
+            printf "  OK    %-50s mode=%s size=%s\n" "$f" \
+                "$(stat -c %a "$f" 2>/dev/null)" \
+                "$(stat -c %s "$f" 2>/dev/null)"
+        else
+            printf "  MISS  %-50s (file not present)\n" "$f"
+        fi
+    done
+} >> "$OUT"
+
 # Final size + permissions hint.
 {
     echo
