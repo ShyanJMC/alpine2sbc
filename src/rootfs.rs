@@ -1010,6 +1010,23 @@ fn configure_via_chroot(
     // duplicates are harmless.
     const BASELINE: &[&str] = &[
         "alpine-base",
+        // ca-certificates-bundle ships /etc/ssl/cert.pem (the trusted-root
+        // bundle that OpenSSL/LibreSSL/musl-tls all consult by default).
+        // Without this file `apk update` against the default
+        // https://dl-cdn.alpinelinux.org/... repos fails on the running
+        // image with "TLS: server certificate not trusted" — apk has the
+        // mirror reachable, the wire is fine, but no anchor for the cert
+        // chain. Stock Alpine pulls this transitively via several base
+        // packages, but on a minirootfs assembled by hand the chain can
+        // miss it. Pin explicitly so a future apk dep change cannot
+        // regress this.
+        //
+        // ca-certificates (without -bundle) adds /usr/sbin/update-ca-
+        // certificates and the /usr/local/share/ca-certificates drop-in
+        // dir, so an operator can install a corporate root CA post-deploy
+        // and run `update-ca-certificates` to merge it into cert.pem.
+        "ca-certificates-bundle",
+        "ca-certificates",
         "openrc",
         // OpenRC-native init scripts for busybox daemons (syslog, crond, klogd).
         // Without this, `rc-update add syslog boot` silently no-ops, the board
@@ -1137,6 +1154,19 @@ fn configure_via_chroot(
     let pkg_str = all.join(" ");
     run_in_chroot(rootfs, &format!("apk add --no-cache {}", pkg_str))
         .context("Package installation failed")?;
+
+    // Rebuild /etc/ssl/cert.pem from the anchors shipped by
+    // ca-certificates-bundle + ca-certificates. Alpine's apk post-install
+    // hook for ca-certificates DOES call this script, but under qemu-
+    // aarch64 user emulation inside bwrap the hook can fail silently
+    // (mismatched syscall ABI between the static-linked update script
+    // and the host kernel). Without a re-run, /etc/ssl/cert.pem ends up
+    // empty or stale; on the booted target `apk update` against
+    // https://dl-cdn.alpinelinux.org/... bails with
+    //   `TLS: server certificate not trusted`
+    // which reads as a network bug but is a missing-anchors bug. Calling
+    // the script unconditionally here is idempotent and cheap (~50 ms).
+    run_in_chroot(rootfs, "update-ca-certificates --fresh 2>/dev/null || true").ok();
 
     // doas or sudo
     let use_doas = config.sudo.use_doas;
