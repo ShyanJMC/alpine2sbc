@@ -1,7 +1,11 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
 [package]
 name = "alpine2sbc"
 version = "0.2.0"
 edition = "2024"
+license = "AGPL-3.0-or-later"
+authors = ["Joaquin ShyanJMC Crespo <shyan@shyanjmc.com>"]
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
