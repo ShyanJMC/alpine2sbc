@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
 #!/bin/sh
 # Regenerate binary test fixtures. Run manually; commit outputs.
 set -e

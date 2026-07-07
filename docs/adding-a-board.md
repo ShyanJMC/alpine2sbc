@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
 # Adding a Board to alpine2sbc
 
 This guide walks through defining a new board in `boards/{board}/board.toml`.

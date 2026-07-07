@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
 # alpine-sbc-builder — full configuration reference
 #
 # Active settings build the Orange Pi 5 Plus image used by `cargo run -- build`.

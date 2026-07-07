@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
 use std::io::Write;
 use std::net::TcpListener;
 use std::sync::Arc;

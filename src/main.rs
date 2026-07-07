@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
 mod action;
 mod alpine;
 mod alpine_edge;

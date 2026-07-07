@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
 use anyhow::{bail, Context, Result};
 use log::info;
 use std::path::Path;

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
 MENU LABEL Alpine Linux ({{BOARD_DISPLAY_NAME}})
 KERNEL /vmlinuz-{{BOARD_NAME}}
 INITRD /initramfs-{{BOARD_NAME}}

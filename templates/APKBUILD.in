@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
 # Template APKBUILD for Armbian-based RK3588 kernel
 # Variables surrounded by {{}} are replaced by alpine-sbc-builder at build time.
 
@@ -8,7 +10,7 @@ pkgrel=0
 pkgdesc="Armbian kernel for {{BOARD_DISPLAY_NAME}} ({{SOC}})"
 url="https://github.com/armbian/linux-rockchip"
 arch="aarch64"
-license="GPL-2.0-only"
+license="AGPL-3.0-or-later"
 depends="mkinitfs"
 makedepends="
     bc

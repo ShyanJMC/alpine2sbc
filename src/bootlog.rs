@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
 // Persist dmesg + pstore panic dumps to /boot/log/ on every boot. Board-agnostic:
 // relies only on the FAT /boot partition (always mounted by localmount) and OpenRC.
 // On boards whose kernel + DT have a working pstore backend (ramoops region), this

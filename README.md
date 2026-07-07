@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
 # alpine2sbc
 
 Build flashable Alpine Linux `.img` files for ARM single-board computers — no root required.
@@ -1194,3 +1196,7 @@ See `boards/orangepi5plus/board.toml` for a complete example.
 All supporting modules (signing, CVE check, flash, health checks, firstboot, config inheritance, variants) are implemented and unit-tested. End-to-end wiring pending.
 
 See `CLAUDE.md` for implementation notes, architectural decisions, and known issue fixes.
+
+## License
+
+This project is licensed under the [GNU Affero General Public License v3.0 or later](LICENSE) (AGPL-3.0-or-later). You may use, modify, and distribute it under the terms of that license. Network use of a modified version requires that you make the corresponding source available to users interacting with it over a network.
