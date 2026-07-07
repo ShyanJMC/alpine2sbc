@@ -86,12 +86,32 @@ pub fn assemble_rootfs(
     // to run on the staging tree (filesystem walk + magic-byte reads), so
     // there is no reason to defer it to a downstream `verify` subcommand —
     // bail the build now instead of producing an unbootable .img.xz.
+    // Expected console devices — same derivation as ensure_securetty: primary
+    // board console + every `console=<dev>` token in extra_cmdline.
+    let console_field = board.toml.boot.console.as_str();
+    let extra_cmdline = board.toml.boot.extra_cmdline.as_deref().unwrap_or("");
+    let primary_console = console_field.split(',').next().unwrap_or("").trim();
+    let mut expected_consoles: Vec<String> = Vec::new();
+    if !primary_console.is_empty() {
+        expected_consoles.push(primary_console.to_string());
+    }
+    for tok in extra_cmdline.split_whitespace() {
+        if let Some(rest) = tok.strip_prefix("console=") {
+            let dev = rest.split(',').next().unwrap_or("").trim();
+            if !dev.is_empty() && !expected_consoles.iter().any(|e| e == dev) {
+                expected_consoles.push(dev.to_string());
+            }
+        }
+    }
+    let expected_refs: Vec<&str> = expected_consoles.iter().map(|s| s.as_str()).collect();
+
     crate::verify::verify_rootfs(
         &rootfs,
         board.name(),
         &kernel.version,
         board.dts(),
         config.image.image_size_mib,
+        &expected_refs,
     )
     .context("rootfs structural verification failed")?
     .into_result()
