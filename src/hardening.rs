@@ -110,6 +110,15 @@ pub struct SshConfigInput<'a> {
     pub users_with_ssh_keys: &'a [String],
 }
 
+/// Generate a hardened sshd_config from `SshConfigInput`.
+///
+/// NOTE: As of the current pipeline, the **canonical** sshd_config writer is
+/// the inline block in `rootfs.rs::configure_via_chroot` — it covers fields
+/// this generator does not (Port/AddressFamily/ListenAddress, KbdInteractive,
+/// AuthorizedKeysFile, PermitTunnel, GatewayPorts, AcceptEnv, Subsystem sftp).
+/// Keep this function as a *future* drop-in once both sides are unified; do
+/// not introduce a second writer call-site against the same /etc/ssh/sshd_config
+/// — diverging hardening would land silently and shred the post-build audit.
 pub fn generate_sshd_config(input: &SshConfigInput) -> String {
     let has_ssh_keys = !input.users_with_ssh_keys.is_empty();
     let disable_pwd = input.config.disable_password_auth
@@ -281,6 +290,14 @@ pub struct SudoConfig {
     pub persist: bool,
 }
 
+/// Generate a minimal doas.conf for the wheel group.
+///
+/// NOTE: The **canonical** doas.conf writer is the inline block in
+/// `rootfs.rs::configure_via_chroot` — it handles per-user
+/// `passwordless_sudo` overrides and operator-supplied `[sudo].extra_rules`,
+/// both of which this generator does not. Keep this here as a fallback for
+/// future code paths (e.g. dry-run preview) but do NOT wire it as the writer
+/// for /etc/doas.conf alongside the inline block.
 pub fn generate_doas_conf(config: &SudoConfig) -> String {
     let persist = if config.persist { " persist" } else { "" };
     let nopass = if !config.require_password { " nopass" } else { "" };
