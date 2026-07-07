@@ -151,40 +151,76 @@ fn build_uboot(
     // swig excluded: SWIG 4.3 would regenerate pylibfdt_wrap.c with incompatible 3-arg API.
     apk_add(&chroot_dir, &["bash", "gcc", "make", "bison", "flex", "python3", "python3-dev", "py3-setuptools", "py3-pip", "py3-libfdt", "git", "openssl-dev", "util-linux-dev", "gnutls-dev"])?;
     // py3-pyelftools not packaged in Alpine edge; install via pip (binman needs it for ELF parsing)
-    run_in_chroot(&chroot_dir, "pip install --break-system-packages --quiet pyelftools")
+    run_in_chroot(&chroot_dir, "pip install --break-system-packages pyelftools")
         .context("Failed to install pyelftools via pip")?;
+    // Confirm the import actually resolves — pip exit 0 on a transient network
+    // glitch can leave the module half-installed and surface much later inside
+    // binman as a cryptic `ModuleNotFoundError: elftools` during U-Boot build.
+    run_in_chroot(&chroot_dir, "python3 -c 'import elftools'")
+        .context("pyelftools installed but `import elftools` failed inside chroot — pip likely produced a partial install")?;
 
     // setuptools >= 82 dropped pkg_resources (used by tools/binman/control.py).
     // Write a minimal shim to whichever site-packages exists in the chroot.
     write_pkg_resources_shim(&chroot_dir)?;
 
-    // Clone U-Boot (skip if already present from a previous run)
-    if !chroot_dir.join("build/uboot/.git").exists() {
+    // Clone U-Boot — sentinel records cloned tag so a config bump triggers
+    // a reclone instead of silently building the old tree against the new
+    // defconfig. `.git` alone is not enough: a stale checkout passes that
+    // test and produces u-boot built against the wrong sources.
+    let uboot_dir = chroot_dir.join("build/uboot");
+    let uboot_sentinel = uboot_dir.join(".uboot_tag");
+    let uboot_needs_clone = !uboot_dir.join(".git").exists()
+        || std::fs::read_to_string(&uboot_sentinel)
+            .map(|s| s.trim() != tag)
+            .unwrap_or(true);
+    if uboot_needs_clone {
+        if uboot_dir.exists() {
+            info!("U-Boot tree present but tag drift detected — wiping {} for reclone", uboot_dir.display());
+            std::fs::remove_dir_all(&uboot_dir)
+                .with_context(|| format!("wipe stale uboot dir {}", uboot_dir.display()))?;
+        }
         info!("Cloning U-Boot {} tag {}", source, tag);
         run_in_chroot(
             &chroot_dir,
             &format!("git clone --depth 1 --branch '{}' '{}' /build/uboot", tag, source),
         )
         .context("Failed to clone U-Boot source")?;
+        std::fs::write(&uboot_sentinel, tag)
+            .with_context(|| format!("write {}", uboot_sentinel.display()))?;
+        record_uboot_git_head(&uboot_dir, &workdir.join(".uboot_commit"));
     } else {
-        info!("U-Boot source already cloned — skipping");
+        info!("U-Boot source already cloned at tag {} — skipping", tag);
     }
 
-    // Clone rkbin if needed (skip if already present)
+    // Clone rkbin if needed — same sentinel pattern, keyed on rkbin_branch.
     if let Some(rkbin) = rkbin_source {
-        if !chroot_dir.join("build/rkbin/.git").exists() {
-            let rkbin_branch = board.toml.uboot
-                .as_ref()
-                .and_then(|u| u.rkbin_branch.as_deref())
-                .unwrap_or("master");
-            info!("Cloning rkbin");
+        let rkbin_branch = board.toml.uboot
+            .as_ref()
+            .and_then(|u| u.rkbin_branch.as_deref())
+            .unwrap_or("master");
+        let rkbin_dir = chroot_dir.join("build/rkbin");
+        let rkbin_sentinel = rkbin_dir.join(".rkbin_branch");
+        let rkbin_needs_clone = !rkbin_dir.join(".git").exists()
+            || std::fs::read_to_string(&rkbin_sentinel)
+                .map(|s| s.trim() != rkbin_branch)
+                .unwrap_or(true);
+        if rkbin_needs_clone {
+            if rkbin_dir.exists() {
+                info!("rkbin tree present but branch drift detected — wiping {} for reclone", rkbin_dir.display());
+                std::fs::remove_dir_all(&rkbin_dir)
+                    .with_context(|| format!("wipe stale rkbin dir {}", rkbin_dir.display()))?;
+            }
+            info!("Cloning rkbin branch {}", rkbin_branch);
             run_in_chroot(
                 &chroot_dir,
                 &format!("git clone --depth 1 --branch '{}' '{}' /build/rkbin", rkbin_branch, rkbin),
             )
             .context("Failed to clone rkbin")?;
+            std::fs::write(&rkbin_sentinel, rkbin_branch)
+                .with_context(|| format!("write {}", rkbin_sentinel.display()))?;
+            record_uboot_git_head(&rkbin_dir, &workdir.join(".rkbin_commit"));
         } else {
-            info!("rkbin already cloned — skipping");
+            info!("rkbin already cloned at branch {} — skipping", rkbin_branch);
         }
     }
 
@@ -233,8 +269,55 @@ fn build_uboot(
     }
 }
 
+/// Resolve HEAD of a git checkout and write the full SHA to `sidecar`.
+/// Non-fatal: a missing `git` binary or detached repo logs a warning and
+/// leaves the sidecar absent — build.lock then records `commit = None`.
+fn record_uboot_git_head(repo: &Path, sidecar: &Path) {
+    use std::process::Command;
+    let out = Command::new("git")
+        .args(["-C", repo.to_str().unwrap_or(""), "rev-parse", "HEAD"])
+        .output();
+    match out {
+        Ok(o) if o.status.success() => {
+            let sha = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if let Err(e) = std::fs::write(sidecar, &sha) {
+                log::warn!("could not write {}: {}", sidecar.display(), e);
+            }
+        }
+        Ok(o) => log::warn!(
+            "git rev-parse HEAD failed for {}: {}",
+            repo.display(),
+            String::from_utf8_lossy(&o.stderr).trim()
+        ),
+        Err(e) => log::warn!("could not invoke git rev-parse for {}: {}", repo.display(), e),
+    }
+}
+
+/// Minimal pkg_resources shim body. setuptools >= 82.0 dropped pkg_resources;
+/// binman uses resource_string + resource_listdir.
+const PKG_RESOURCES_SHIM: &str = concat!(
+    "import importlib, os as _os\n",
+    "def _d(pkg):\n",
+    "    for i in range(len(str(pkg).split('.')),0,-1):\n",
+    "        p='.'.join(str(pkg).split('.')[:i])\n",
+    "        try:\n",
+    "            m=importlib.import_module(p)\n",
+    "            d=getattr(m,'__path__',None)\n",
+    "            if d: return d[0]\n",
+    "            f=getattr(m,'__file__',None)\n",
+    "            if f: return _os.path.dirname(f)\n",
+    "        except ImportError: pass\n",
+    "    raise ImportError(pkg)\n",
+    "def resource_string(pkg,name):\n",
+    "    with open(_os.path.join(_d(pkg),name),'rb') as f: return f.read()\n",
+    "def resource_listdir(pkg,name):\n",
+    "    return _os.listdir(_os.path.join(_d(pkg),name))\n",
+);
+
 /// Write a minimal pkg_resources shim into the chroot's site-packages.
-/// setuptools >= 82.0 dropped pkg_resources; binman uses resource_string + resource_listdir.
+/// Rewrite if existing file's bytes do not match — a truncated or stale shim
+/// from a crashed prior run would otherwise survive existence-only checks
+/// and fail later inside binman with a confusing ImportError.
 fn write_pkg_resources_shim(chroot_dir: &Path) -> Result<()> {
     let site_packages = std::fs::read_dir(chroot_dir.join("usr/lib"))
         .context("Failed to read chroot /usr/lib")?
@@ -245,27 +328,14 @@ fn write_pkg_resources_shim(chroot_dir: &Path) -> Result<()> {
         .context("No Python site-packages dir found in chroot")?;
 
     let shim = site_packages.join("pkg_resources.py");
-    if shim.exists() {
-        return Ok(());
+    if let Ok(existing) = std::fs::read(&shim) {
+        if existing == PKG_RESOURCES_SHIM.as_bytes() {
+            return Ok(());
+        }
+        info!("pkg_resources shim content drift detected — rewriting {}", shim.display());
     }
-    std::fs::write(&shim, concat!(
-        "import importlib, os as _os\n",
-        "def _d(pkg):\n",
-        "    for i in range(len(str(pkg).split('.')),0,-1):\n",
-        "        p='.'.join(str(pkg).split('.')[:i])\n",
-        "        try:\n",
-        "            m=importlib.import_module(p)\n",
-        "            d=getattr(m,'__path__',None)\n",
-        "            if d: return d[0]\n",
-        "            f=getattr(m,'__file__',None)\n",
-        "            if f: return _os.path.dirname(f)\n",
-        "        except ImportError: pass\n",
-        "    raise ImportError(pkg)\n",
-        "def resource_string(pkg,name):\n",
-        "    with open(_os.path.join(_d(pkg),name),'rb') as f: return f.read()\n",
-        "def resource_listdir(pkg,name):\n",
-        "    return _os.listdir(_os.path.join(_d(pkg),name))\n",
-    )).with_context(|| format!("Failed to write pkg_resources shim to {}", shim.display()))
+    std::fs::write(&shim, PKG_RESOURCES_SHIM)
+        .with_context(|| format!("Failed to write pkg_resources shim to {}", shim.display()))
 }
 
 /// Return `find` shell commands that resolve BL31 and ROCKCHIP_TPL blobs inside /build/rkbin.
