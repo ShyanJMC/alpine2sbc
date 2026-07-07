@@ -123,6 +123,13 @@ impl BuildState {
                 .with_context(|| format!("Cannot create tmp state: {}", tmp.display()))?;
             f.write_all(content.as_bytes())?;
             f.flush()?;
+            // sync_all so the bytes are durable BEFORE the rename. Without
+            // this, a power loss between rename and the kernel flushing the
+            // tmp file leaves a rename-target pointing at a zero-length
+            // inode — `--resume` then crashes parsing empty TOML, or worse,
+            // skips a phase it has not actually completed.
+            f.sync_all()
+                .with_context(|| format!("Failed to fsync state tmp: {}", tmp.display()))?;
         }
         std::fs::rename(&tmp, &path)
             .with_context(|| format!("Cannot rename state tmp: {}", path.display()))
