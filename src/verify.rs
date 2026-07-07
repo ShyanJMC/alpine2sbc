@@ -43,6 +43,7 @@ pub fn verify_rootfs(
     kernel_version: &str,
     dts_name: Option<&str>,
     image_size_mib: u32,
+    expected_consoles: &[&str],
 ) -> Result<VerifyReport> {
     info!("Verifying rootfs (logical layer)…");
     let mut r = VerifyReport::new();
@@ -121,6 +122,60 @@ pub fn verify_rootfs(
     //   * /etc/runlevels/{sysinit,boot,default} dir empty → openrc command
     //     succeeds but starts nothing — networking, sshd, firewall all silent.
     verify_boot_chain(rootfs, &mut r);
+
+    // First-boot service symlink. If the rootfs ships /etc/init.d/firstboot
+    // and /usr/local/sbin/firstboot.sh but the runlevel symlink is missing
+    // (e.g. apk reset /etc/runlevels during a hook), the rootfs partition
+    // never resizes past its build-time 2 GiB and the GPT backup-header
+    // repair never runs. Silent failure on the booted board.
+    //
+    // Use symlink_metadata, NOT exists(): the symlink target
+    // `/etc/init.d/firstboot` is an absolute path that resolves against the
+    // *host* root at build time, so exists() always dereferences to a missing
+    // file and reports a false positive. symlink_metadata stats the link
+    // itself — exactly what install_firstboot creates.
+    let firstboot_link = rootfs.join("etc/runlevels/default/firstboot");
+    if firstboot_link.symlink_metadata().is_err() {
+        r.error(
+            "/etc/runlevels/default/firstboot symlink missing — rootfs will not auto-expand \
+             on first boot and GPT backup header will stay broken",
+        );
+    }
+
+    // /etc/resolv.conf populated. Empty file means apk/curl/dns inside the
+    // image fail until NetworkManager or the operator writes one — the
+    // configure phase always writes operator-configured nameservers + four
+    // public anycasts, so an empty file here means the writer silently
+    // no-op'd (e.g. config carried an empty [network.dns] *and* the public
+    // fallback was disabled).
+    let resolv = rootfs.join("etc/resolv.conf");
+    match std::fs::metadata(&resolv) {
+        Ok(m) if m.len() > 0 => {}
+        Ok(_) => r.error("/etc/resolv.conf is empty — DNS will fail until manually populated"),
+        Err(_) => r.error("/etc/resolv.conf missing — DNS resolution will fail"),
+    }
+
+    // securetty must list every console device the board can possibly use to
+    // accept a login (busybox-login refuses root on tty NOT in securetty).
+    // The build-time writer (`ensure_securetty`) takes board.console + every
+    // `console=<dev>` token in extra_cmdline; verify it actually landed.
+    if !expected_consoles.is_empty() {
+        let securetty = rootfs.join("etc/securetty");
+        match std::fs::read_to_string(&securetty) {
+            Ok(content) => {
+                for dev in expected_consoles {
+                    let present = content.lines().any(|l| l.trim() == *dev);
+                    if !present {
+                        r.error(format!(
+                            "/etc/securetty missing `{}` — login on this console will be refused",
+                            dev
+                        ));
+                    }
+                }
+            }
+            Err(_) => r.error("/etc/securetty missing — every console login will be refused"),
+        }
+    }
 
     // Inode estimate
     check_inode_estimate(rootfs, image_size_mib, &mut r);
