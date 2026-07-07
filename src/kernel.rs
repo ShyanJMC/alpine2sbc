@@ -51,13 +51,14 @@ pub fn prepare_kernel(
     alpine_version: &str,
     extra_repos: &[String],
     delete_chroot: bool,
+    kernel_completed: bool,
 ) -> Result<KernelArtifacts> {
     // Determine mode
     let mode = kernel_mode(config);
     info!("[3/7] KERNEL — mode: {}", mode);
 
     match mode {
-        "build" => build_kernel(workdir, config, board, minirootfs, alpine_version, extra_repos, delete_chroot),
+        "build" => build_kernel(workdir, config, board, minirootfs, alpine_version, extra_repos, delete_chroot, kernel_completed),
         "apk" => download_kernel_apk(workdir, config, board),
         "firmware" => fetch_firmware(workdir, config, board),
         other => bail!("Unknown kernel mode: {}", other),
@@ -86,6 +87,7 @@ fn build_kernel(
     alpine_version: &str,
     extra_repos: &[String],
     delete_chroot: bool,
+    kernel_completed: bool,
 ) -> Result<KernelArtifacts> {
     // Kernel source from config.kernel.build or board.toml [kernel]
     let (source, branch, defconfig, fragments) = if let Some(ref ko) = config.kernel {
@@ -110,7 +112,15 @@ fn build_kernel(
     let modules_dir  = chroot_dir.join("build/kernel-modules");
     let modules_tar  = workdir.join("kernel-modules.tar.gz");
 
-    let fresh = delete_chroot || !chroot_dir.exists() || !kern_src_dir.exists();
+    // `fresh` triggers full setup + clone + defconfig. Force it whenever the
+    // state machine doesn't already mark the kernel phase as completed: a
+    // crashed prior run may have left a half-cloned kern_src_dir that passes
+    // the fs-presence check but lacks the trees `make` needs. Belt-and-braces
+    // with the existing fs checks so a manually-deleted chroot still recovers.
+    let fresh = delete_chroot
+        || !chroot_dir.exists()
+        || !kern_src_dir.exists()
+        || !kernel_completed;
 
     if fresh {
         // 1. Set up chroot with build tools (no abuild needed — we call make directly)
@@ -135,6 +145,11 @@ fn build_kernel(
             None,
         )
         .context("Failed to clone kernel source")?;
+
+        // Capture commit SHA so build.lock pins the exact tree even when the
+        // upstream branch ref later rebases. Sidecar file lets main.rs surface
+        // it without threading another return value through phase boundaries.
+        record_git_head(&kern_src_dir, &workdir.join(".kernel_commit"))?;
 
         // 3. Generate base defconfig
         info!("Generating defconfig: {}", defconfig);
@@ -181,7 +196,7 @@ fn build_kernel(
         // by modpost as an undefined-symbol target. This was the source of the
         // `iommu_get_dma_cookie [rknpu.ko] undefined` error before the fragment
         // had the correct ROCKCHIP_RKNPU=n entry.
-        run_in_chroot(&chroot_dir, "find /build/kernel-src -name '*.ko' -delete 2>/dev/null || true")
+        run_in_chroot(&chroot_dir, "find /build/kernel-src -name '*.ko' -delete")
             .context("Failed to purge stale .ko files")?;
     }
 
@@ -289,10 +304,38 @@ fn build_kernel(
         .context("Cannot detect kernel version from modules_install output")?;
     info!("Detected kernel version: {}", version);
 
+    let vmlinuz = kern_src_dir.join("arch/arm64/boot/Image");
+    let dtb_dir = kern_src_dir.join("arch/arm64/boot/dts/rockchip");
+
+    // Defensive: `make` exit 0 does not guarantee Image / dtbs landed
+    // (defconfig name mismatch, fragment disabling ARCH_ARM64 etc).
+    // Catch here so phase 5 doesn't fail with a misleading "missing file" error.
+    if !vmlinuz.is_file() {
+        bail!(
+            "Kernel build finished but Image is missing: {}\n\
+             Fix: check defconfig name resolves to an arm64 target and CONFIG_ARM64=y is not disabled by a fragment.",
+            vmlinuz.display()
+        );
+    }
+    if !dtb_dir.is_dir() {
+        bail!(
+            "Kernel build finished but DTB directory is missing: {}\n\
+             Fix: confirm CONFIG_ARCH_ROCKCHIP=y and that `make dtbs` ran without errors.",
+            dtb_dir.display()
+        );
+    }
+    if !modules_tar.is_file() {
+        bail!(
+            "Kernel build finished but modules tarball is missing: {}\n\
+             Fix: tar step may have failed silently — re-run with `build -d`.",
+            modules_tar.display()
+        );
+    }
+
     Ok(KernelArtifacts {
         version,
-        vmlinuz: kern_src_dir.join("arch/arm64/boot/Image"),
-        dtb_dir: kern_src_dir.join("arch/arm64/boot/dts/rockchip"),
+        vmlinuz,
+        dtb_dir,
         modules_tar: Some(modules_tar),
         apk_path: None,
     })
@@ -500,6 +543,33 @@ fn copy_firmware_from_path(fw_dir: &Path, src: &Path, _board: &GenericBoard) -> 
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
+
+/// Resolve HEAD of a git checkout and write the full SHA to `sidecar`.
+/// Non-fatal: a missing `git` binary or detached repo logs a warning and
+/// leaves the sidecar absent — build.lock will then carry `commit = None`,
+/// which is honest about what we know rather than failing the build.
+fn record_git_head(repo: &Path, sidecar: &Path) -> Result<()> {
+    use std::process::Command;
+    let out = Command::new("git")
+        .args(["-C", repo.to_str().unwrap_or(""), "rev-parse", "HEAD"])
+        .output();
+    match out {
+        Ok(o) if o.status.success() => {
+            let sha = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            std::fs::write(sidecar, &sha)
+                .with_context(|| format!("write {}", sidecar.display()))?;
+        }
+        Ok(o) => {
+            log::warn!(
+                "git rev-parse HEAD failed for {}: {}",
+                repo.display(),
+                String::from_utf8_lossy(&o.stderr).trim()
+            );
+        }
+        Err(e) => log::warn!("could not invoke git rev-parse for {}: {}", repo.display(), e),
+    }
+    Ok(())
+}
 
 fn detect_kernel_version(modules_dir: &Path) -> Option<String> {
     std::fs::read_dir(modules_dir)
