@@ -54,6 +54,23 @@ pub struct UbootLock {
     pub url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
+    /// U-Boot source repository (mode=build) — e.g. https://github.com/u-boot/u-boot.git
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Tag / branch passed to git (e.g. v2024.10)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    /// Resolved commit SHA after clone — pins the exact tree so two builds
+    /// against the same moving branch produce identical bytes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// rkbin source (when present) for Rockchip BL31 + DDR blobs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rkbin_source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rkbin_branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rkbin_commit: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
