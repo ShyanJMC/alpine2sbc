@@ -11,6 +11,11 @@ use crate::secret::SecretString;
 pub struct SigningConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// When true AND `enabled`, a missing key is a hard build failure
+    /// instead of a warn-and-skip. Default false preserves the dev-build
+    /// fast path: unsigned image, build still succeeds.
+    #[serde(default)]
+    pub required: bool,
     pub key_env: Option<String>,
     pub key_path: Option<String>,
     pub password_env: Option<String>,
@@ -75,6 +80,13 @@ pub fn sign_image(
     let key_path = match config.resolve_key_path() {
         Some(p) if p.exists() => p,
         Some(p) => {
+            if config.required {
+                bail!(
+                    "Signing key not found at '{}' and [signing].required=true — refusing to ship unsigned image. \
+                     Set SBC_SIGNING_KEY or configure [signing].key_path.",
+                    p.display()
+                );
+            }
             warn!(
                 "Signing key not found at '{}' — skipping image signing. \
                  Set SBC_SIGNING_KEY or configure [signing].key_path.",
@@ -83,6 +95,9 @@ pub fn sign_image(
             return Ok(None);
         }
         None => {
+            if config.required {
+                bail!("[signing].required=true but no signing key path could be resolved (no env var, no key_path, no default).");
+            }
             warn!("No signing key configured — skipping image signing.");
             return Ok(None);
         }
