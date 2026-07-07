@@ -337,6 +337,7 @@ fn cmd_build(cli: Cli, delete_chroot: bool, resume: bool, cve_fail_on: &str) -> 
     guard::bail_if_aborted()?;
 
     // Phase 3: Kernel
+    let kernel_completed = bstate.is_completed("kernel");
     bstate.mark_running("kernel", &cli.workdir)?;
     let kernel_artifacts = match kernel::prepare_kernel(
         &cli.workdir,
@@ -346,6 +347,7 @@ fn cmd_build(cli: Cli, delete_chroot: bool, resume: bool, cve_fail_on: &str) -> 
         alpine_version,
         &extra_repos,
         delete_chroot,
+        kernel_completed,
     ) {
         Ok(k) => { bstate.mark_completed("kernel", &cli.workdir)?; k }
         Err(e) => {
@@ -444,12 +446,21 @@ fn cmd_build(cli: Cli, delete_chroot: bool, resume: bool, cve_fail_on: &str) -> 
         apkindex_community_sha256: None,
         apkindex_retrieved_at: None,
     };
+    // Helper: read a sidecar SHA file dropped by kernel.rs / uboot.rs after
+    // their respective `git clone`, so the build.lock captures the exact tree
+    // even when the upstream branch ref later rebases under us.
+    let read_sidecar = |name: &str| -> Option<String> {
+        std::fs::read_to_string(cli.workdir.join(name))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
     let kernel_lock = buildlock::KernelLock {
         mode: if config.kernel.is_some() { "build".into() } else { "build".into() },
         armbian_family: None,
         source: board.toml.kernel.as_ref().and_then(|k| k.source.clone()),
         branch: board.toml.kernel.as_ref().and_then(|k| k.branch.clone()),
-        commit: None,
+        commit: read_sidecar(".kernel_commit"),
         kernel_version: Some(kernel_artifacts.version.clone()),
         config_hash: None,
     };
@@ -461,6 +472,12 @@ fn cmd_build(cli: Cli, delete_chroot: bool, resume: bool, cve_fail_on: &str) -> 
         },
         url: board.toml.uboot.as_ref().and_then(|u| u.url.clone()),
         sha256: board.toml.uboot.as_ref().and_then(|u| u.sha256.clone()),
+        source: board.toml.uboot.as_ref().and_then(|u| u.source.clone()),
+        tag: board.toml.uboot.as_ref().and_then(|u| u.tag.clone()),
+        commit: read_sidecar(".uboot_commit"),
+        rkbin_source: board.toml.uboot.as_ref().and_then(|u| u.rkbin_source.clone()),
+        rkbin_branch: board.toml.uboot.as_ref().and_then(|u| u.rkbin_branch.clone()),
+        rkbin_commit: read_sidecar(".rkbin_commit"),
     };
     let img_sha = checksum::sha256_file(&image_path).ok();
     let img_size = std::fs::metadata(&image_path).ok().map(|m| m.len());
@@ -547,6 +564,9 @@ fn cmd_kernel(cli: Cli, delete_chroot: bool, _resume: bool) -> Result<()> {
     let extra_repos = config.packages.repository_urls();
     let minirootfs = alpine::download_minirootfs(&dl_dir, alpine_version, arch.alpine_arch())?;
 
+    // Standalone `kernel` subcommand: no .state.toml in play here, so treat
+    // the kernel as not-completed and let prepare_kernel decide freshness
+    // from filesystem state alone. Caller pass-through is honored.
     let artifacts = kernel::prepare_kernel(
         &cli.workdir,
         &config,
@@ -555,6 +575,7 @@ fn cmd_kernel(cli: Cli, delete_chroot: bool, _resume: bool) -> Result<()> {
         alpine_version,
         &extra_repos,
         delete_chroot,
+        false,
     )?;
 
     println!(
